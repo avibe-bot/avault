@@ -1439,16 +1439,18 @@ fn agent_purges_grants_while_deliver_run_child_is_running() {
 /// A child command that passes only if a second child reaches the same rendezvous while it is
 /// still running, which is impossible if the agent serializes requests.
 fn rendezvous_command(dir: &std::path::Path, env: &str, expected: &str) -> serde_json::Value {
-    let dir = dir.to_str().unwrap();
+    // Each shell registers its own PID; do not infer its slot from a racing mkdir's exit code.
     json!([
         "/bin/sh",
         "-c",
         format!(
-            "mkdir '{dir}/a' 2>/dev/null || mkdir '{dir}/b'; i=0; \
-             while [ ! -d '{dir}/a' ] || [ ! -d '{dir}/b' ]; do \
+            "dir=$1; : > \"$dir/child-$$\" || exit 2; i=0; \
+             while :; do set -- \"$dir\"/child-*; [ $# -eq 2 ] && break; \
              i=$((i+1)); [ $i -gt 500 ] && exit 3; sleep 0.02; done; \
              test \"${env}\" = '{expected}'"
-        )
+        ),
+        "rendezvous",
+        dir
     ])
 }
 

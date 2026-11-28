@@ -1,5 +1,5 @@
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../build-support/linux-link.rs");
     println!("cargo:rerun-if-env-changed=HOST");
     println!("cargo:rerun-if-env-changed=TARGET");
 
@@ -7,7 +7,13 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     // Cross cfg checks do not need host linker paths; the release Linux jobs are native.
     if target == host && target.contains("linux") {
-        print_pkg_config_libdir("libcrypto");
+        for var in [
+            "PKG_CONFIG_PATH",
+            "PKG_CONFIG_LIBDIR",
+            "PKG_CONFIG_SYSROOT_DIR",
+        ] {
+            println!("cargo:rerun-if-env-changed={var}");
+        }
         print_gcc_file_libdir("libatomic.a");
         print_gcc_file_libdir("libgcc.a");
         // Keep TPM/OpenSSL static so the CLI can start on hosts without tpm2-tss installed.
@@ -19,7 +25,13 @@ fn main() {
             "-ltss2-tctildr",
             "-ltss2-tcti-device",
             "-ltss2-mu",
-            "-lcrypto",
+        ] {
+            println!("cargo:rustc-link-arg={arg}");
+        }
+        // OpenSSL's private libraries depend on the distro build configuration.
+        // Keep their order and search paths inside the same static archive group.
+        print_static_crypto_flags();
+        for arg in [
             "-latomic",
             "-lgcc",
             "-Wl,--end-group",
@@ -31,21 +43,23 @@ fn main() {
     }
 }
 
-fn print_pkg_config_libdir(package: &str) {
+fn print_static_crypto_flags() {
     let output = std::process::Command::new("pkg-config")
-        .args(["--variable=libdir", package])
+        .env("PKG_CONFIG_ALLOW_SYSTEM_LIBS", "1")
+        .args(["--static", "--libs", "libcrypto"])
         .output()
-        .unwrap_or_else(|err| panic!("failed to run pkg-config for {package}: {err}"));
+        .expect("failed to run pkg-config for libcrypto");
     if !output.status.success() {
         panic!(
-            "pkg-config failed for {package}: {}",
+            "pkg-config --static --libs libcrypto failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
 
-    let libdir = String::from_utf8(output.stdout)
-        .unwrap_or_else(|err| panic!("pkg-config returned non-UTF-8 libdir for {package}: {err}"));
-    println!("cargo:rustc-link-search=native={}", libdir.trim());
+    let flags = std::str::from_utf8(&output.stdout).expect("non-UTF-8 libcrypto flags");
+    for arg in shlex::split(flags).expect("malformed libcrypto flags from pkg-config") {
+        println!("cargo:rustc-link-arg={arg}");
+    }
 }
 
 fn print_gcc_file_libdir(file: &str) {
