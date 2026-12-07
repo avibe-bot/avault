@@ -2,6 +2,8 @@
 //!
 //! One-shot CLI: control via argv/JSON, bulk blobs via stdin, results via stdout.
 
+mod system;
+
 use anyhow::{anyhow, bail, Context};
 #[cfg(unix)]
 use avault_core::BlindBoxKeypair;
@@ -89,6 +91,8 @@ USAGE:
     avault [--store auto|keychain|tpm|file|file-passphrase] COMMAND ...
     avault seal --name NAME
     avault seal --name NAME --blind-box
+    avault system seal --key sys.im.example.default.token < value
+    avault system unseal --key sys.im.example.default.token < envelope.json
     avault generate-secret --name NAME --type password --length N [--no-digits] [--no-symbols] [--no-lookalikes]
     avault generate-secret --name NAME --type hex|base64 --bytes N
     avault deliver run --name NAME --env VAR [--envelope-file PATH] -- COMMAND [ARGS...]
@@ -179,6 +183,7 @@ fn run(args: Vec<OsString>) -> anyhow::Result<u8> {
             print!("{USAGE}");
             Ok(0)
         }
+        "system" => system::command(&args[1..], &config),
         "seal" => seal_cmd(&args[1..], &config, &mut stdin),
         "generate-secret" => generate_secret_cmd(&args[1..], &config, &mut stdin),
         "deliver" => deliver_cmd(&args[1..], &config, &mut stdin),
@@ -2702,11 +2707,20 @@ fn find_json_field_value(input: &[u8], field: &[u8]) -> anyhow::Result<usize> {
 }
 
 fn decode_json_string_bytes(input: &[u8]) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    decode_json_string_bytes_to_cap(input, MAX_STDIN_SECRET_BYTES)
+}
+
+fn decode_json_string_bytes_to_cap(
+    input: &[u8],
+    max_len: usize,
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     if input.first() != Some(&b'"') {
         bail!("JSON string expected");
     }
 
-    let mut out = Zeroizing::new(Vec::with_capacity(input.len().min(MAX_STDIN_SECRET_BYTES)));
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        input.len().min(max_len.saturating_add(4)),
+    ));
     let mut index = 1;
     while index < input.len() {
         match input[index] {
@@ -2735,7 +2749,7 @@ fn decode_json_string_bytes(input: &[u8]) -> anyhow::Result<Zeroizing<Vec<u8>>> 
             byte if byte < 0x20 => bail!("invalid control byte in JSON string"),
             byte => out.push(byte),
         }
-        if out.len() > MAX_STDIN_SECRET_BYTES {
+        if out.len() > max_len {
             bail!("stdin secret input exceeds the supported size limit");
         }
         index += 1;
@@ -3149,7 +3163,7 @@ impl AgentState {
 
 /// Loads the standard master from the machine store for the resident agent.
 #[cfg(unix)]
-type AgentMasterLoader = Box<dyn Fn() -> anyhow::Result<MasterKey> + Send + Sync>;
+type AgentMasterLoader = Box<dyn Fn(bool) -> anyhow::Result<MasterKey> + Send + Sync>;
 
 #[cfg(unix)]
 enum AgentMasterSource {
@@ -3199,6 +3213,11 @@ impl AgentMasterCache {
     /// Return the master for one crypto operation. Callers drop it as soon as they have opened
     /// their envelopes.
     fn get(&self) -> anyhow::Result<Arc<MasterKey>> {
+        self.get_for(false)
+    }
+
+    // Only a seal may initialize an empty store. Reads must never create a replacement key.
+    fn get_for(&self, create: bool) -> anyhow::Result<Arc<MasterKey>> {
         let loader = match &self.source {
             AgentMasterSource::Unlocked(master) => return Ok(Arc::clone(master)),
             AgentMasterSource::Store(loader) => loader,
@@ -3210,7 +3229,7 @@ impl AgentMasterCache {
         if let Some(master) = self.use_cached()? {
             return Ok(master);
         }
-        let master = Arc::new(loader().context("failed to load standard master key")?);
+        let master = Arc::new(loader(create).context("failed to load standard master key")?);
         let (mut cached, now) = self.lock_cached()?;
         *cached = Some(CachedMaster {
             key: Arc::clone(&master),
@@ -3513,7 +3532,13 @@ fn run_agent(options: AgentOptions, input: &mut impl Read) -> anyhow::Result<u8>
                 bail!("file-passphrase agent requires --unlock")
             }
         };
-        AgentMasterSource::Store(Box::new(move || avault_store::load_master_key(backend)))
+        AgentMasterSource::Store(Box::new(move |create| {
+            if create {
+                avault_store::load_or_create_master_key(backend)
+            } else {
+                avault_store::load_master_key(backend)
+            }
+        }))
     };
     let keypair = avault_core::generate_blind_box_keypair();
     let listener = bind_agent_socket(&options.socket_path)?;
@@ -3623,7 +3648,8 @@ fn run_agent_connection(mut stream: UnixStream, agent: &AgentShared) -> anyhow::
             }
         };
         let response = handle_agent_frame(frame.as_slice(), agent);
-        write_agent_json_frame(&mut stream, &response)?;
+        drop(frame);
+        write_agent_frame(&mut stream, &response)?;
     }
 }
 
@@ -3720,12 +3746,19 @@ fn validate_agent_home_ancestors(parent: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn handle_agent_frame(frame: &[u8], agent: &AgentShared) -> serde_json::Value {
-    match handle_agent_frame_inner(frame, agent) {
-        Ok(response) => response,
-        Err(err) => serde_json::to_value(agent_error_response(&err))
-            .expect("agent error response serializes"),
-    }
+fn handle_agent_frame(frame: &[u8], agent: &AgentShared) -> Zeroizing<Vec<u8>> {
+    let response = system::agent::dispatch(frame, agent).and_then(|system| match system {
+        Some(bytes) => Ok(bytes),
+        None => Ok(Zeroizing::new(serde_json::to_vec(
+            &handle_agent_frame_inner(frame, agent)?,
+        )?)),
+    });
+    response.unwrap_or_else(|err| {
+        Zeroizing::new(
+            serde_json::to_vec(&agent_error_response(&err))
+                .expect("agent error response serializes"),
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -3734,7 +3767,7 @@ fn handle_agent_frame_inner(
     agent: &AgentShared,
 ) -> anyhow::Result<serde_json::Value> {
     let request: AgentRequest =
-        serde_json::from_slice(frame).context("agent frame JSON is invalid")?;
+        serde_json::from_slice(frame).map_err(|_| anyhow!("agent frame JSON is invalid"))?;
     match request {
         AgentRequest::Pubkey => agent_ok(PubkeyOutput {
             public_key: agent.keypair.public_key_b64(),
@@ -4438,7 +4471,7 @@ mod tests {
             let (release, release_rx) = mpsc::channel::<()>();
             let release_rx = Mutex::new(release_rx);
             let counter = Arc::clone(&loads);
-            let source = AgentMasterSource::Store(Box::new(move || {
+            let source = AgentMasterSource::Store(Box::new(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let _ = entered_tx.send(());
                 release_rx
@@ -4461,7 +4494,7 @@ mod tests {
         fn counting_loader(byte: u8) -> (AgentMasterSource, Arc<AtomicUsize>) {
             let loads = Arc::new(AtomicUsize::new(0));
             let counter = Arc::clone(&loads);
-            let source = AgentMasterSource::Store(Box::new(move || {
+            let source = AgentMasterSource::Store(Box::new(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Ok(test_key(byte))
             }));
@@ -4547,7 +4580,11 @@ mod tests {
         }
 
         fn frame(agent: &AgentShared, request: serde_json::Value) -> serde_json::Value {
-            handle_agent_frame(&serde_json::to_vec(&request).unwrap(), agent)
+            serde_json::from_slice(&handle_agent_frame(
+                &serde_json::to_vec(&request).unwrap(),
+                agent,
+            ))
+            .unwrap()
         }
 
         #[test]
@@ -4784,7 +4821,7 @@ mod tests {
 
         #[test]
         fn agent_errors_carry_the_full_cause_chain() {
-            let source = AgentMasterSource::Store(Box::new(|| {
+            let source = AgentMasterSource::Store(Box::new(|_| {
                 Err(anyhow!("User interaction is not allowed.")
                     .context(avault_store::KeychainAuthorizationRequired))
             }));
@@ -4818,9 +4855,46 @@ mod tests {
         }
 
         #[test]
+        fn system_batch_uses_one_read_handle_and_keychain_errors_are_frame_level() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            let source = AgentMasterSource::Store(Box::new(move |create| {
+                assert!(!create);
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(test_key(0x12))
+            }));
+            // With zero cache TTL, an accidental per-item get would call the loader again.
+            let agent = AgentShared::new(
+                avault_core::generate_blind_box_keypair(),
+                source,
+                Duration::ZERO,
+            );
+            let key = "sys.a.b.c.d";
+            let env = avault_core::system_secret::seal_system_secret(&[0x12; 32], key, b"fixture")
+                .unwrap();
+            let item = serde_json::json!({"key":key,"envelope":env});
+            let req = serde_json::json!({"type":"system.unseal","items":[item,item]});
+            let out = frame(&agent, req.clone());
+            assert_eq!(out["result"]["items"][1]["ok"], true);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let denied = agent_with(AgentMasterSource::Store(Box::new(|_| {
+                Err(anyhow!(avault_store::KeychainAuthorizationRequired))
+            })));
+            for req in [
+                req,
+                serde_json::json!({"type":"system.seal","key":key,"plaintext_b64":"YQ=="}),
+            ] {
+                let out = frame(&denied, req);
+                assert_eq!(out["ok"], false);
+                assert_eq!(out["code"], "keychain_authorization_required");
+                assert!(out.get("result").is_none());
+            }
+        }
+
+        #[test]
         fn agent_errors_without_a_code_omit_it() {
             let source =
-                AgentMasterSource::Store(Box::new(|| Err(anyhow!("master key file is missing"))));
+                AgentMasterSource::Store(Box::new(|_| Err(anyhow!("master key file is missing"))));
             let agent = agent_with(source);
             install_grant(&agent, "standard", "UNUSED", &[0x28u8; 32]);
             let response = frame(

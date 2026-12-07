@@ -18,8 +18,8 @@ avault makes the split real:
 
 ## What it guarantees
 
-- **Python never holds keys, never decrypts, never keeps reusable secret state.** It relays only ciphertext or **blind boxes** (sealed to avault). avault is the sole opener, and **plaintext only flows in — never back out**.
-- **No `decrypt → plaintext` verb.** A value can only be *delivered* (into a child env / file / HTTP egress) or *signed*; it is never returned to the caller.
+- **For User Vault, Python never receives decrypted values or custody keys.** A user value can only be delivered (child env / file / HTTP egress) or used to sign; there is no user-record `decrypt → plaintext` verb.
+- **Avibe's own runtime credentials have a separate authenticated domain.** Only `system unseal` can return one of these values to its local consumer. Relabeling a User Vault envelope cannot make it a system credential. See DESIGN §10.1.
 - **Two trust roots, chosen per secret:**
   - **Standard (machine-rooted):** master key in macOS Keychain when available, otherwise a hardware keystore / TPM where implemented, or the cross-platform file store fallback. Headless use OK. For API keys.
   - **Protected (human-rooted):** the root (VMK) is wrapped by a passkey/password and only the browser can unlock it; the machine alone cannot decrypt. No headless use. For signing keys & crown jewels.

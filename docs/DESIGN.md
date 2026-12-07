@@ -12,7 +12,7 @@
 
 Build **`avault`** — a small, hardened **Rust** key-custody core under the `avibe-bot` org — and make it the only component in Avibe that ever holds key material or performs cryptography. We write it fresh (we do **not** fork `vt`), but we borrow `vt`'s proven ideas: a pure crypto core (`derive_dek` / AEAD-with-AAD / `Zeroizing`) and the "agent-as-DEK-broker" release protocol.
 
-Avibe (Python) keeps only **metadata and orchestration**. It never holds the master key, never decrypts, and never holds reusable secret state. The wire between Python and `avault` carries only **ciphertext** or **blobs sealed to `avault`** ("blind boxes") — never plaintext, never key material.
+For **User Vault**, Avibe (Python) keeps metadata and orchestration; it never receives a decrypted user value or a custody key. Avibe is separately a consumer of **its own runtime credentials**. Only those records can be unsealed to the caller (§10.1).
 
 `avault` integrates the same way `askill` does: a dependency that `vibe runtime prepare` ensures, resolved on `PATH`, surfaced in Settings · Dependencies.
 
@@ -327,6 +327,31 @@ Generalized from `vt`'s `AuthCache` rigor: strict TTL with **no** sliding refres
   avault treats the name as an opaque UTF-8 string in envelope AAD, blind-box AAD, operation hashes, and the grant DEK cache key. It must not narrow it to a shell name; only env and inject target names are validated as shell names. Because every envelope binds its record name, a field cannot be opened as another field or as the default value. Keypair records have no fields. Vectors: the `GITHUB_LOGIN.username` cases in `tests/vectors/p2_core_crypto.json`. Avibe contract: `avibe/docs/plans/2026-10-13-vault-multi-field-secrets.md`.
 - **Protected tier:** VMK wrapped by N factor-copies (password via scrypt; passkey-PRF copies added browser-side), each secret's DEK wrapped by the VMK — the format already prototyped in `storage/vault_protected.py` and `ui/src/lib/vaultCrypto.ts`, now produced/consumed across the browser ↔ `avault` boundary. Protected value opens reconstruct the v2 AAD from `wrap_meta.record_meta` (`static` or `keypair` public key), `scheme`, and `v`.
 
+### 10.1 System credentials: a separate machine-rooted domain
+
+Avibe is the authorized consumer of its own runtime credentials, like the target of a
+`deliver run`, not an orchestrator relaying somebody else's secret. `system unseal` may
+return those values to the local caller. It never returns a User Vault value, signing key,
+DEK or master key. The runtime is responsible for not persisting or logging the plaintext;
+avault does not implement Avibe's config migration or change the `vault_secrets` table.
+As with other standard-tier operations, this does not protect against a hostile same-UID
+process that can access the unlocked store or socket.
+
+Each field has a distinct key `sys.<domain>.<provider>.<instance>.<field>`: exactly five
+segments, the last four each 1–64 ASCII lowercase letters, digits, `_` or `-`, at most 256
+bytes total. One field gets one random 32-byte DEK. Both AES-256-GCM operations (value
+under DEK, DEK under machine master) authenticate the same UTF-8 JSON, sorted keys, no
+spaces or newline, with independent random 12-byte nonces. For example:
+
+```json
+{"domain":"avault:system-secret:aad:v1","key":"sys.im.slack.default.bot_token","scheme":"machine-aesgcm-v1","version":1}
+```
+
+There are **no AAD fallbacks**. Removing the outer metadata cannot make the record usable
+in a User Vault operation, and adding system metadata to an old P0, P1 or protected
+record cannot make `system unseal` open it. A User Vault reader also rejects an explicit
+`domain: "system"` before opening. See `crates/avault-core/tests/fixtures/system_secret_aad_vector.json`.
+
 ---
 
 ## 11. Memory hygiene — why Rust, and the honest residuals
@@ -371,7 +396,7 @@ The blind box assumes the browser gets `avault`'s **genuine** public key. A full
 1. **CLI one-shot (P1):** the daemon spawns `avault seal/open/...`; it reads the master key, uses it, wipes it on `Drop`, exits. **This is the more conservative transport** — no listening endpoint to defend, and the key is in memory only for the op (a tiny window).
 2. **Resident agent (P2):** `avault agent` listens on a unix socket, holds the grant DEK-set for its TTL, and is the signing oracle. It is **strictly more exposed** (a long-lived key in memory + a socket to defend), so it is used only where cross-call state is required (grant DEK-cache, signing). Harden it: short **idle-timeout zeroize**, cache **DEKs, not the master 24/7** (a machine-store master is cached only while standard-tier requests keep using it and is dropped after the idle timeout; Appendix C · Concurrency and key lifetimes), `mlock` + no-coredump, and `SO_PEERCRED` / `LOCAL_PEERCRED` peer-uid auth (no shared token).
 
-Peer-cred gates *other users* and remote, not a same-uid process — which is correct, because the standard tier's boundary is the OS account anyway (§4.1). Same-uid misuse is bounded by the narrow interface (no `decrypt → plaintext`), full audit, hardware non-extractability, and — for high-value secrets — the protected tier (cryptographic enforcement, not caller-auth).
+Peer-cred gates *other users* and remote, not a same-uid process — which is correct, because the standard tier's boundary is the OS account anyway (§4.1). Same-uid misuse of User Vault records is bounded by the narrow interface (no User Vault `decrypt → plaintext`), full audit, hardware non-extractability, and — for high-value secrets — the protected tier (cryptographic enforcement, not caller-auth).
 
 **Ingest without Python reading plaintext:** for the CLI `set` path, pass stdin's **file descriptor** straight to the `avault` subprocess (Python never `read()`s the bytes). For the web path, the browser uses the blind box (§7.1).
 
@@ -500,7 +525,7 @@ These are starting recommendations, not frozen choices — items #2 (envelope) a
 
 ### Minimal interface
 
-`avault` exposes a deliberately narrow verb set. The defining property: **there is no `decrypt → plaintext` verb.** Plaintext only goes _in_ (sealed); it can only be *delivered* or *signed*, never returned to the caller.
+For **User Vault** there is no `decrypt → plaintext` verb. A user value may be delivered or used to sign, never returned by avault to its caller. The separate runtime-credential contract is below (§10.1).
 
 | Verb | Input | Output | Purpose |
 |---|---|---|---|
@@ -1129,9 +1154,37 @@ atomically through an owner-only temporary file, fsync, rename, and
 parent-directory fsync. Unix uses 0600; Windows uses a protected owner-only DACL.
 Protected inject uses the agent grant path and rejects inline one-shot DEK boxes.
 
+### System credential transport
+
+With the normal `--store` options, `system seal --key KEY` reads 1 byte–1 MiB of raw stdin
+and writes the JSON below. `system unseal --key KEY` reads that JSON (max 2 MiB), verifies
+the requested key, domain, version, scheme and both authentication tags, and writes exact
+raw bytes to stdout, **without a newline**. The first stdin line still unlocks an explicit
+`file-passphrase` store. Status: `0` success, `77` Keychain approval needed, `70` other
+failure. Do not place secrets in argv, logs, environment-based RPC payloads or diagnostics.
+
+```json
+{"v":1,"domain":"system","key":"sys.im.slack.default.bot_token","scheme":"machine-aesgcm-v1","ciphertext":"<base64>","nonce":"<base64>","wrap_meta":"<JSON string containing v, scheme, wrapped_dek and dek_nonce>"}
+```
+
+On the same peer-UID-authorized socket, `system.seal` takes `key` and `plaintext_b64`
+(standard padded base64); `result` contains `key` and `envelope`. `system.unseal` takes an
+`items` array of `{key,envelope}`. An empty batch succeeds without store access. Otherwise
+one existing master handle is acquired for the entire batch; **only sealing** may create
+a master on first use. At most 128 items; request and response frames at most 2 MiB.
+
+The ordered `result.items` array has `{key,ok:true,plaintext_b64}` or
+`{key,ok:false,code,error}` per input, preserving duplicate keys and isolating malformed
+items. Codes: `invalid_key` (key missing/invalid; the result uses `""` rather than
+reflecting unvalidated input), `key_mismatch`, `invalid_domain`, `corrupt_envelope`
+(including malformed metadata and AEAD authentication failure). A missing store or
+Keychain denial is instead a **frame** failure, with no partial plaintext; in particular
+`keychain_authorization_required` retains its existing code and authorize hint. No grant,
+shared token, or interactive unlock is added to either system RPC.
+
 ### Transport
 
-Two modes, the same integration touchpoints as `askill`. **Both channels carry only names, blind boxes, ciphertext, and results — never plaintext or keys.**
+Two modes, the same integration touchpoints as `askill`. **Neither channel returns User Vault plaintext or custody keys.**
 
 - **P1 — CLI subprocess (askill-shaped).** Avibe spawns the `avault` binary. Control args via argv/JSON; **bulk blobs (blind boxes, ciphertext) via stdin** (kept out of argv so they don't show in `ps`); results via **stdout JSON**. The `run` child inherits stdio. One-shot: use the key, zeroize, exit.
 - **P2 — resident agent (unix socket).** `avault agent` listens on `~/.avibe/run/avault.sock` (0600) and exchanges **length-prefixed JSON frames**. Authorization is **`SO_PEERCRED` (Linux) / `LOCAL_PEERCRED` (macOS)**: `avault` reads the connecting peer's uid/pid to confirm it is the same-user Avibe daemon — **no shared token**, so no decrypt-authorizing secret is re-introduced into Python. The agent is resident so it can hold the grant DEK-cache and act as the signing oracle (keys held across calls).
@@ -1515,7 +1568,7 @@ are permanent: changing either makes every approval stale.
 - **Other users / remote: refused.** The socket is `0600`, owned by the service user; `avault` checks the kernel-supplied peer **uid** (`SO_PEERCRED`/`LOCAL_PEERCRED`, unforgeable) and accepts only its own uid. There is no network listener. The P1 CLI is `fork`/`exec`-ed directly by the daemon, so there is no "someone else connects" surface at all.
 - **Another program running as the *same* user: can call avault — by design.** The standard tier's boundary *is* the OS account: an attacker already running as your uid can read the file-store master key, `ptrace` the daemon, etc. — so refusing same-uid callers would be security theater.
 - **Why same-uid is still acceptable — three backstops + one root answer:**
-  1. **Narrow interface** — even a same-uid caller can only `deliver`/`sign` (results); there is no `decrypt → plaintext`.
+  1. **Narrow User Vault interface** — even a same-uid caller cannot use `system unseal` on User Vault ciphertext; only the distinct runtime-credential domain returns plaintext.
   2. **Full audit** — every call is recorded.
   3. **Hardware non-extractability** — with TPM/SE the key can't be exfiltrated; an attacker can at most *coerce a use* (which is audited), not steal the key.
   4. **Root answer = the protected tier** — `avault` has no VMK and cannot decrypt without a browser-released DEK, so for high-value secrets "who can call avault" stops mattering; the cryptography enforces it.

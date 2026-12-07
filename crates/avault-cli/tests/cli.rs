@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/generate_secret.rs"]
 mod generate_secret;
+#[path = "support/system_secret_agent.rs"]
+mod system_secret_agent;
 
 fn avault() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_avault"));
