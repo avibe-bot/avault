@@ -57,15 +57,24 @@ deliver() {
 deliver "$creator" --store keychain
 echo "ok: the creating binary reads the master key"
 
-failures=0
-for store in keychain auto; do
-    status=0
-    stderr="$(deliver "$other" --store "$store" 2>&1 >/dev/null)" || status=$?
+system_key=sys.im.probe.default.token
+system_envelope="$(printf 'not-a-secret' | "$creator" --store keychain system seal --key "$system_key")"
+
+check_denied() {
+    local label="$1" status=0 stderr
+    shift
+    stderr="$("$@" 2>&1 >/dev/null)" || status=$?
     if [[ "$status" -eq 77 && "$stderr" == *'run `avault key authorize`'* ]]; then
-        echo "ok: --store $store without authorization exits 77 with the authorize hint"
+        echo "ok: $label without authorization exits 77 with the authorize hint"
     else
-        echo "FAIL: --store $store exited $status, expected 77 with the authorize hint: $stderr" >&2
+        echo "FAIL: $label exited $status, expected 77 with the authorize hint" >&2
         failures=$((failures + 1))
     fi
+}
+failures=0
+for store in keychain auto; do
+    check_denied "$store deliver" deliver "$other" --store "$store"
+    check_denied "$store system seal" "$other" --store "$store" system seal --key "$system_key" <<< 'not-a-secret'
+    check_denied "$store system unseal" "$other" --store "$store" system unseal --key "$system_key" <<< "$system_envelope"
 done
 exit "$failures"

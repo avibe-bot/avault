@@ -12,9 +12,9 @@ whole reason to exist is to keep keys and plaintext out of the Python agent runt
 
 **The invariant — never break it:**
 
-> Plaintext and key material flow **into** avault only. avault returns **ciphertext,
-> delivery results, exit codes, or signatures** — never plaintext, never keys. There is no
-> `decrypt → plaintext` verb.
+> User Vault verbs never return plaintext or custody keys. Only `system unseal` may return
+> Avibe's own `sys.*` credential to its runtime, using a separate authenticated domain
+> (DESIGN §10.1); never accept a User Vault envelope there.
 
 ## 2. Architecture
 
@@ -49,9 +49,8 @@ and gets back ciphertext/results.
 
 ## 4. Interface & transport
 
-Narrow verb set: `pubkey`, `seal`, `deliver` (run/fetch/inject), `sign`, `key export|import`,
-`verify`, and `agent` (resident: adds `grant`/`release` DEK-cache). Full contract in DESIGN
-Appendix C.
+Narrow verb set: `pubkey`, `seal`, `system seal|unseal`, `deliver`, `sign`, `key`, `verify`,
+and `agent` (resident grant cache). See DESIGN Appendix C.
 
 `verify` is the one keyless verb: it checks a public signature against a public key and
 digest, and must never select, unlock, or read a store.

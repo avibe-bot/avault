@@ -9,8 +9,8 @@
 //!
 //! Design: see `docs/DESIGN.md` (§10 envelope, §11 memory hygiene, Appendix B).
 //!
-//! Invariant: plaintext only flows *in*; this crate returns ciphertext, signatures, or
-//! `Zeroizing` buffers that the caller delivers — it never hands plaintext back to Python.
+//! User Vault plaintext is returned only in `Zeroizing` buffers for delivery, never to the
+//! orchestrator. Only the separate system-secret domain can be opened for the runtime itself.
 //!
 //! `verifying` is the one keyless path: it checks a public signature against a public key
 //! and digest and returns only whether it verifies.
@@ -31,6 +31,7 @@ mod generate_secret;
 mod hd;
 mod secp256k1;
 mod signing;
+pub mod system_secret;
 mod verifying;
 
 pub use blind_box::{
@@ -92,10 +93,35 @@ pub const SCRYPT_P: u32 = 1;
 /// The fields are base64/JSON text to match the P0 Python `vault_crypto.py`
 /// dataclass and SQLite columns exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "UserEnvelopeWire")]
 pub struct Sealed {
     pub ciphertext: String,
     pub nonce: String,
     pub wrap_meta: String,
+}
+
+// Legacy readers ignored unrelated extra columns. Preserve that behavior but never silently
+// discard a system-domain declaration on the way into a user delivery/signing path.
+#[derive(Deserialize)]
+struct UserEnvelopeWire {
+    ciphertext: String,
+    nonce: String,
+    wrap_meta: String,
+    domain: Option<String>,
+}
+
+impl TryFrom<UserEnvelopeWire> for Sealed {
+    type Error = &'static str;
+    fn try_from(wire: UserEnvelopeWire) -> Result<Self, Self::Error> {
+        if wire.domain.as_deref() == Some("system") {
+            return Err("system envelope is not a User Vault record");
+        }
+        Ok(Self {
+            ciphertext: wire.ciphertext,
+            nonce: wire.nonce,
+            wrap_meta: wire.wrap_meta,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,16 +190,32 @@ fn seal_with_scheme(
     value: &[u8],
     scheme: &str,
 ) -> anyhow::Result<Sealed> {
+    seal_with_aads(
+        master_key,
+        value,
+        scheme,
+        &aad_for_scheme(name, scheme),
+        &[],
+    )
+}
+
+fn seal_with_aads(
+    master_key: &[u8; KEY_BYTES],
+    value: &[u8],
+    scheme: &str,
+    value_aad: &[u8],
+    wrap_aad: &[u8],
+) -> anyhow::Result<Sealed> {
     let mut dek = Zeroizing::new([0u8; KEY_BYTES]);
     OsRng.fill_bytes(dek.as_mut());
 
     let mut value_nonce = [0u8; NONCE_BYTES];
     OsRng.fill_bytes(&mut value_nonce);
-    let ciphertext = encrypt_with_key(&dek, &value_nonce, value, &aad_for_scheme(name, scheme))?;
+    let ciphertext = encrypt_with_key(&dek, &value_nonce, value, value_aad)?;
 
     let mut dek_nonce = [0u8; NONCE_BYTES];
     OsRng.fill_bytes(&mut dek_nonce);
-    let wrapped_dek = encrypt_with_key(master_key, &dek_nonce, dek.as_ref(), &[])?;
+    let wrapped_dek = encrypt_with_key(master_key, &dek_nonce, dek.as_ref(), wrap_aad)?;
 
     let wrap_meta = WrapMeta {
         v: WRAP_META_VERSION,
@@ -258,10 +300,19 @@ pub fn open(
 }
 
 fn unwrap_dek(master_key: &[u8; KEY_BYTES], meta: &WrapMeta) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let dek_nonce = decode_nonce(&meta.dek_nonce, "dek_nonce")?;
-    let wrapped_dek = unb64(&meta.wrapped_dek, "wrapped_dek")?;
+    unwrap_dek_with_aad(master_key, &meta.dek_nonce, &meta.wrapped_dek, &[])
+}
+
+fn unwrap_dek_with_aad(
+    master_key: &[u8; KEY_BYTES],
+    nonce: &str,
+    wrapped: &str,
+    aad: &[u8],
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let dek_nonce = decode_nonce(nonce, "dek_nonce")?;
+    let wrapped_dek = unb64(wrapped, "wrapped_dek")?;
     let dek = Zeroizing::new(
-        decrypt_with_key(master_key, &dek_nonce, &wrapped_dek, &[]).context("DEK unwrap failed")?,
+        decrypt_with_key(master_key, &dek_nonce, &wrapped_dek, aad).context("DEK unwrap failed")?,
     );
     if dek.len() != KEY_BYTES {
         bail!("DEK unwrap produced invalid length");
