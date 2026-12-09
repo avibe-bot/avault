@@ -112,6 +112,9 @@ fn totp_one_shot_base32_and_otpauth_roundtrip_and_rejections() {
     assert!(!String::from_utf8_lossy(&out_bad_seed.stderr).contains("SEED_SENTINEL"));
 }
 
+// Elevated Windows CI runners assign newly created files to the Administrators group under
+// `CreatedFileOwner::Keep`, matching `crates/avault-cli/tests/cli.rs` (`#![cfg(unix)]`).
+#[cfg(unix)]
 #[test]
 fn deliver_inject_computes_live_totp_code_never_seed() {
     let tmp = tempfile::tempdir().unwrap();
