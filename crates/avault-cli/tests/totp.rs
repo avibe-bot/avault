@@ -116,10 +116,10 @@ fn totp_one_shot_base32_and_otpauth_roundtrip_and_rejections() {
 fn deliver_inject_computes_live_totp_code_never_seed() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("vault");
-    let out_file = tmp.path().join("injected.json");
 
     let env_pass = seal(&home, "LOGIN", b"hunter2-plain");
     let env_totp = seal(&home, "LOGIN.totp", TOTP_SEED_B32.as_bytes());
+    let out_file = home.join("injected.json");
     let req = json!({
         "path": out_file,
         "format": "json",

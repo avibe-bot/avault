@@ -84,6 +84,8 @@ const MIN_APPROVAL_NONCE_BYTES: usize = 16;
 const MAX_APPROVAL_NONCE_BYTES: usize = 128;
 const FETCH_REDACTION: &str = "[avault-redacted]";
 const MAX_TOTP_MIN_TTL_SECS: u64 = 60;
+const MAX_TOTP_BATCH_WAIT_SECS: u64 = 120;
+const MAX_TOTP_WAIT_ITERATIONS: usize = 64;
 
 const USAGE: &str = "\
 avault — Avibe Vaults custody core
@@ -1181,11 +1183,14 @@ fn validate_totp_min_ttl(min_ttl_secs: Option<u64>, period: Option<u64>) -> anyh
     Ok(min)
 }
 
-fn current_unix_seconds() -> anyhow::Result<u64> {
-    Ok(SystemTime::now()
+fn current_unix_duration() -> anyhow::Result<Duration> {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .context("system clock is before UNIX_EPOCH")?
-        .as_secs())
+        .context("system clock is before UNIX_EPOCH")
+}
+
+fn current_unix_seconds() -> anyhow::Result<u64> {
+    Ok(current_unix_duration()?.as_secs())
 }
 
 fn parse_totp_entry(
@@ -1200,29 +1205,95 @@ fn parse_totp_entry(
     Ok(spec)
 }
 
-fn compute_totp_now(spec: &TotpSpec, min_ttl_secs: Option<u64>) -> anyhow::Result<TotpOutput> {
-    let min_ttl = validate_totp_min_ttl(min_ttl_secs, Some(spec.period()))?;
-    let mut now = current_unix_seconds()?;
-    let mut totp = generate_totp_at(spec, now);
-    if min_ttl > 0 && totp.remaining_seconds < min_ttl {
-        let wait_ms = totp
-            .remaining_seconds
-            .saturating_mul(1000)
-            .saturating_add(50);
-        std::thread::sleep(Duration::from_millis(wait_ms));
-        now = current_unix_seconds()?;
-        totp = generate_totp_at(spec, now);
+/// Find the earliest Unix second `>= now_secs` where every TOTP entry in a batch simultaneously
+/// satisfies its `min_ttl_secs` constraint (so no later wait can expire an earlier entry's code).
+fn plan_totp_target_unix(now_secs: u64, constraints: &[(u64, u64)]) -> anyhow::Result<u64> {
+    let mut target = now_secs;
+    for _ in 0..MAX_TOTP_WAIT_ITERATIONS {
+        let mut next_target = target;
+        for &(period, min_ttl) in constraints {
+            let remaining = period - (target % period);
+            if min_ttl > 0 && remaining < min_ttl {
+                next_target = next_target.max(target.saturating_add(remaining));
+            }
+        }
+        if next_target == target {
+            return Ok(target);
+        }
+        if next_target.saturating_sub(now_secs) > MAX_TOTP_BATCH_WAIT_SECS {
+            bail!(
+                "no shared TOTP delivery window satisfies all min_ttl_secs within {MAX_TOTP_BATCH_WAIT_SECS}s"
+            );
+        }
+        target = next_target;
     }
-    Ok(TotpOutput {
-        code: totp.code,
-        period: totp.period,
-        remaining_seconds: totp.remaining_seconds,
-        expires_at_unix: totp.expires_at_unix,
-    })
+    bail!("could not align TOTP delivery windows for batch")
+}
+
+/// Compute a single TOTP code, dropping `spec` before any `min_ttl_secs` sleep so no decrypted
+/// TOTP seed stays live in memory while waiting for the next window.
+fn compute_totp_now(spec: TotpSpec, min_ttl_secs: Option<u64>) -> anyhow::Result<TotpOutput> {
+    let min_ttl = validate_totp_min_ttl(min_ttl_secs, Some(spec.period()))?;
+    let now = current_unix_duration()?;
+    let now_secs = now.as_secs();
+    let target_secs = plan_totp_target_unix(now_secs, &[(spec.period(), min_ttl)])?;
+    let mut output = {
+        let totp = generate_totp_at(&spec, target_secs);
+        TotpOutput {
+            code: totp.code,
+            period: totp.period,
+            remaining_seconds: totp.remaining_seconds,
+            expires_at_unix: totp.expires_at_unix,
+        }
+    };
+    // Drop and zeroize the TOTP seed before sleeping into the target window.
+    drop(spec);
+
+    if target_secs > now_secs {
+        let target_dur = Duration::from_secs(target_secs);
+        let sleep_dur = target_dur
+            .saturating_sub(now)
+            .saturating_add(Duration::from_millis(25));
+        std::thread::sleep(sleep_dur);
+        let after_secs = current_unix_seconds()?;
+        let window_start = output.expires_at_unix.saturating_sub(output.period);
+        if after_secs < window_start || after_secs >= output.expires_at_unix {
+            bail!("system clock shifted outside the planned TOTP window during wait");
+        }
+        let actual_remaining = output.expires_at_unix - after_secs;
+        if min_ttl > 0 && actual_remaining < min_ttl {
+            bail!("TOTP remaining TTL fell below min_ttl_secs after wait");
+        }
+        output.remaining_seconds = actual_remaining;
+    }
+    Ok(output)
 }
 
 fn materialize_opened_entries(entries: Vec<OpenedEntry>) -> anyhow::Result<Vec<OpenedSecret>> {
+    let mut constraints: Vec<(u64, u64)> = Vec::new();
+    for entry in &entries {
+        if let OpenedEntry::Totp {
+            spec, min_ttl_secs, ..
+        } = entry
+        {
+            let min_ttl = validate_totp_min_ttl(*min_ttl_secs, Some(spec.period()))?;
+            constraints.push((spec.period(), min_ttl));
+        }
+    }
+    let now = if constraints.is_empty() {
+        Duration::ZERO
+    } else {
+        current_unix_duration()?
+    };
+    let now_secs = now.as_secs();
+    let target_secs = if constraints.is_empty() {
+        0
+    } else {
+        plan_totp_target_unix(now_secs, &constraints)?
+    };
+
     let mut opened = Vec::with_capacity(entries.len());
+    let mut planned_totps: Vec<(u64, u64, u64)> = Vec::new(); // (period, expires_at_unix, min_ttl)
     for entry in entries {
         match entry {
             OpenedEntry::Plain(secret) => opened.push(secret),
@@ -1231,18 +1302,40 @@ fn materialize_opened_entries(entries: Vec<OpenedEntry>) -> anyhow::Result<Vec<O
                 spec,
                 min_ttl_secs,
             } => {
-                let result = compute_totp_now(&spec, min_ttl_secs);
+                let min_ttl = min_ttl_secs.unwrap_or(0);
+                let totp = generate_totp_at(&spec, target_secs);
                 drop(spec);
-                match result {
-                    Ok(output) => opened.push(OpenedSecret {
-                        name,
-                        plaintext: Zeroizing::new(output.code.into_bytes()),
-                    }),
-                    Err(err) => {
-                        opened.zeroize();
-                        return Err(err);
-                    }
-                }
+                planned_totps.push((totp.period, totp.expires_at_unix, min_ttl));
+                opened.push(OpenedSecret {
+                    name,
+                    plaintext: Zeroizing::new(totp.code.into_bytes()),
+                });
+            }
+        }
+    }
+
+    // All TOTP seeds are already dropped & zeroized before sleeping into the shared window.
+    if !planned_totps.is_empty() && target_secs > now_secs {
+        let target_dur = Duration::from_secs(target_secs);
+        let sleep_dur = target_dur
+            .saturating_sub(now)
+            .saturating_add(Duration::from_millis(25));
+        std::thread::sleep(sleep_dur);
+        let after_secs = match current_unix_seconds() {
+            Ok(secs) => secs,
+            Err(err) => {
+                opened.zeroize();
+                return Err(err);
+            }
+        };
+        for (period, expires_at_unix, min_ttl) in planned_totps {
+            let window_start = expires_at_unix.saturating_sub(period);
+            if after_secs < window_start
+                || after_secs >= expires_at_unix
+                || (min_ttl > 0 && expires_at_unix - after_secs < min_ttl)
+            {
+                opened.zeroize();
+                bail!("system clock shifted outside the planned TOTP window during batch wait");
             }
         }
     }
@@ -1270,8 +1363,7 @@ fn totp_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> any
     .with_context(|| format!("open failed for {}", request.name))?;
     drop(unlock);
     let spec = parse_totp_entry(plaintext, request.min_ttl_secs)?;
-    let output = compute_totp_now(&spec, request.min_ttl_secs)?;
-    drop(spec);
+    let output = compute_totp_now(spec, request.min_ttl_secs)?;
     println!(
         "{}",
         serde_json::to_string(&output).context("failed to encode totp output")?
@@ -4217,8 +4309,7 @@ fn handle_agent_frame_inner(
                         .with_context(|| format!("invalid TOTP seed for {name}"))
                 },
             )?;
-            let output = compute_totp_now(&spec, min_ttl_secs)?;
-            drop(spec);
+            let output = compute_totp_now(spec, min_ttl_secs)?;
             agent_ok(output)
         }
     }
@@ -5540,5 +5631,16 @@ mod tests {
         };
 
         assert!(err.to_string().contains("grant is missing or expired"));
+    }
+
+    #[test]
+    fn plan_totp_target_unix_coordinates_batch_waits() {
+        // At t=29 (1s left in a 30s window), entry 1 has min_ttl=0 and entry 2 has min_ttl=5:
+        // both advance to t=30 so entry 1 is computed for the same post-wait window as entry 2.
+        assert_eq!(plan_totp_target_unix(29, &[(30, 0), (30, 5)]).unwrap(), 30);
+        // Already satisfies all constraints: no wait.
+        assert_eq!(plan_totp_target_unix(10, &[(30, 5), (30, 10)]).unwrap(), 10);
+        // Mixed periods: period=30 (1s left, min_ttl=5) pushes to t=30, where period=20 has 10s left (satisfies min_ttl=5).
+        assert_eq!(plan_totp_target_unix(29, &[(30, 5), (20, 5)]).unwrap(), 30);
     }
 }
