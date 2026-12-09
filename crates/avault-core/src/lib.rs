@@ -32,6 +32,7 @@ mod hd;
 mod secp256k1;
 mod signing;
 pub mod system_secret;
+mod totp;
 mod verifying;
 
 pub use blind_box::{
@@ -55,6 +56,10 @@ pub use signing::{
     LocalSignerProvider, SignatureResult, SignatureScheme, SignerProvider,
     SIGN_SCHEME_ECDSA_SECP256K1_DER, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, SIGN_SCHEME_ED25519,
     SIGN_SCHEME_SCHNORR_SECP256K1_BIP340, SIGN_SCHEME_SCHNORR_SECP256K1_BIP341_KEYPATH,
+};
+pub use totp::{
+    generate_totp_at, TotpAlgorithm, TotpCode, TotpSpec, DEFAULT_TOTP_DIGITS,
+    DEFAULT_TOTP_PERIOD_SECS, MAX_TOTP_PERIOD_SECS,
 };
 pub use verifying::verify_ecdsa_secp256k1_der;
 

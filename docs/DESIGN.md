@@ -1154,6 +1154,37 @@ atomically through an owner-only temporary file, fsync, rename, and
 parent-directory fsync. Unix uses 0600; Windows uses a protected owner-only DACL.
 Protected inject uses the agent grant path and rejects inline one-shot DEK boxes.
 
+`deliver inject` also accepts optional `"totp": true` and `"min_ttl_secs": N`
+(`0 <= N < period`, `N <= 60`) on any entry (as does `deliver run`). When `totp`
+is set, `avault` parses the opened plaintext as a Base32 seed or
+`otpauth://totp/...` URI (`SHA1`/`SHA256`/`SHA512`, `6`/`8` digits, period
+`1..=300` s), waits into the next time window if `remaining_seconds < min_ttl_secs`,
+delivers only the computed live decimal OTP code, and zeroizes the seed immediately.
+No seed ever reaches the child environment or injected file.
+
+One-shot `avault totp` computes a live code for a Standard-tier envelope without
+ever returning the seed:
+
+```json
+{
+  "name": "GITHUB.totp",
+  "tier": "standard",
+  "envelope": { "ciphertext": "...", "nonce": "...", "wrap_meta": "..." },
+  "min_ttl_secs": 5
+}
+```
+
+Response:
+
+```json
+{
+  "code": "482917",
+  "period": 30,
+  "remaining_seconds": 19,
+  "expires_at_unix": 1796800020
+}
+```
+
 ### System credential transport
 
 With the normal `--store` options, `system seal --key KEY` reads 1 byte–1 MiB of raw stdin
@@ -1436,6 +1467,23 @@ Response `result` is the normal signature output:
 ```json
 { "signature": "<hex signature bytes>", "recovery_id": 0 }
 ```
+
+Agent `totp` computes a live RFC 6238 code for a Standard-tier envelope or a
+Protected-tier envelope covered by a `deliver` grant DEK, never releasing the
+seed and dropping the grant/master handle before any `min_ttl_secs` window wait:
+
+```json
+{
+  "type": "totp",
+  "grant_id": "gr_123",
+  "name": "GITHUB.totp",
+  "tier": "protected",
+  "envelope": { "ciphertext": "...", "nonce": "...", "wrap_meta": "..." },
+  "min_ttl_secs": 5
+}
+```
+
+Response `result` has `{ "code", "period", "remaining_seconds", "expires_at_unix" }`.
 
 ### Where avault's own keys live (esp. Linux without a Keychain)
 
