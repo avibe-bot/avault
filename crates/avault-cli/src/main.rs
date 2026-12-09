@@ -8,8 +8,8 @@ use anyhow::{anyhow, bail, Context};
 #[cfg(unix)]
 use avault_core::BlindBoxKeypair;
 use avault_core::{
-    BlindBox, BlindBoxContext, ExportBlob, LocalSignerProvider, Sealed, SecretGeneration,
-    SignatureScheme, SignerProvider,
+    generate_totp_at, BlindBox, BlindBoxContext, ExportBlob, LocalSignerProvider, Sealed,
+    SecretGeneration, SignatureScheme, SignerProvider, TotpSpec,
 };
 use avault_store::{Backend, MasterKey, PassphraseFileStore};
 #[cfg(unix)]
@@ -39,9 +39,9 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 #[cfg(unix)]
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::{Host, Url};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -83,6 +83,7 @@ const MIN_APPROVAL_NONCE_BYTES: usize = 16;
 #[cfg(unix)]
 const MAX_APPROVAL_NONCE_BYTES: usize = 128;
 const FETCH_REDACTION: &str = "[avault-redacted]";
+const MAX_TOTP_MIN_TTL_SECS: u64 = 60;
 
 const USAGE: &str = "\
 avault — Avibe Vaults custody core
@@ -108,6 +109,7 @@ USAGE:
     avault keypair derive-public < derive-public-request.json
     avault pubkey
     avault sign < sign-request.json
+    avault totp < totp-request.json
     avault verify < verify-request.json
     avault agent [--store auto|keychain|tpm|file|file-passphrase] [--unlock] [--socket PATH] [--idle-timeout-secs SECS]
     avault version
@@ -191,6 +193,7 @@ fn run(args: Vec<OsString>) -> anyhow::Result<u8> {
         "keypair" => keypair_cmd(&args[1..], &config, &mut stdin),
         "pubkey" => pubkey_cmd(&args[1..], &config, &mut stdin),
         "sign" => sign_cmd(&args[1..], &config, &mut stdin),
+        "totp" => totp_cmd(&args[1..], &config, &mut stdin),
         // Keyless: `verify` is not given the store selection, so it cannot reach a store.
         "verify" => verify_cmd(&args[1..], &mut stdin),
         "agent" => agent_cmd(&args[1..], &config, &mut stdin),
@@ -989,8 +992,9 @@ fn deliver_run_cmd(
         if secrets.is_empty() {
             bail!("deliver run requires at least one secret");
         }
-        let opened = open_env_secrets(secrets, &unlock)?;
+        let entries = open_env_secrets(secrets, &unlock)?;
         drop(unlock);
+        let opened = materialize_opened_entries(entries)?;
         run_child_with_opened_env(command, opened, true)
     } else {
         let run_options = parse_deliver_run_options(options)?;
@@ -1003,11 +1007,14 @@ fn deliver_run_cmd(
             env: run_options.env_name,
             tier: SecretTier::Standard,
             envelope: sealed,
+            totp: false,
+            min_ttl_secs: None,
             dek_blindbox: None,
             approval: None,
         }];
-        let opened = open_env_secrets(secrets, &unlock)?;
+        let entries = open_env_secrets(secrets, &unlock)?;
         drop(unlock);
+        let opened = materialize_opened_entries(entries)?;
         run_child_with_opened_env(command, opened, envelope_stdin)
     }
 }
@@ -1019,6 +1026,10 @@ struct EnvSecretInput {
     #[serde(default = "default_secret_tier")]
     tier: SecretTier,
     envelope: Sealed,
+    #[serde(default)]
+    totp: bool,
+    #[serde(default)]
+    min_ttl_secs: Option<u64>,
     #[serde(default)]
     dek_blindbox: Option<BlindBox>,
     #[serde(default)]
@@ -1036,9 +1047,36 @@ struct NamedSecretInput {
     key: Option<String>,
     envelope: Sealed,
     #[serde(default)]
+    totp: bool,
+    #[serde(default)]
+    min_ttl_secs: Option<u64>,
+    #[serde(default)]
     dek_blindbox: Option<BlindBox>,
     #[serde(default)]
     approval: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TotpRequest {
+    name: String,
+    #[serde(default = "default_secret_tier")]
+    tier: SecretTier,
+    envelope: Sealed,
+    #[serde(default)]
+    min_ttl_secs: Option<u64>,
+    #[serde(default)]
+    dek_blindbox: Option<BlindBox>,
+    #[serde(default)]
+    approval: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct TotpOutput {
+    code: String,
+    period: u64,
+    remaining_seconds: u64,
+    expires_at_unix: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1119,6 +1157,126 @@ struct InjectInput {
 struct OpenedSecret {
     name: String,
     plaintext: Zeroizing<Vec<u8>>,
+}
+
+enum OpenedEntry {
+    Plain(OpenedSecret),
+    Totp {
+        name: String,
+        spec: TotpSpec,
+        min_ttl_secs: Option<u64>,
+    },
+}
+
+fn validate_totp_min_ttl(min_ttl_secs: Option<u64>, period: Option<u64>) -> anyhow::Result<u64> {
+    let min = min_ttl_secs.unwrap_or(0);
+    if min > MAX_TOTP_MIN_TTL_SECS {
+        bail!("min_ttl_secs exceeds maximum ({MAX_TOTP_MIN_TTL_SECS})");
+    }
+    if let Some(period) = period {
+        if min >= period {
+            bail!("min_ttl_secs must be less than TOTP period ({period}s)");
+        }
+    }
+    Ok(min)
+}
+
+fn current_unix_seconds() -> anyhow::Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before UNIX_EPOCH")?
+        .as_secs())
+}
+
+fn parse_totp_entry(
+    plaintext: Zeroizing<Vec<u8>>,
+    min_ttl_secs: Option<u64>,
+) -> anyhow::Result<TotpSpec> {
+    validate_totp_min_ttl(min_ttl_secs, None)?;
+    let raw = secret_utf8(plaintext.as_slice(), "TOTP seed")?;
+    let spec = TotpSpec::parse(raw)?;
+    validate_totp_min_ttl(min_ttl_secs, Some(spec.period()))?;
+    drop(plaintext);
+    Ok(spec)
+}
+
+fn compute_totp_now(spec: &TotpSpec, min_ttl_secs: Option<u64>) -> anyhow::Result<TotpOutput> {
+    let min_ttl = validate_totp_min_ttl(min_ttl_secs, Some(spec.period()))?;
+    let mut now = current_unix_seconds()?;
+    let mut totp = generate_totp_at(spec, now);
+    if min_ttl > 0 && totp.remaining_seconds < min_ttl {
+        let wait_ms = totp
+            .remaining_seconds
+            .saturating_mul(1000)
+            .saturating_add(50);
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        now = current_unix_seconds()?;
+        totp = generate_totp_at(spec, now);
+    }
+    Ok(TotpOutput {
+        code: totp.code,
+        period: totp.period,
+        remaining_seconds: totp.remaining_seconds,
+        expires_at_unix: totp.expires_at_unix,
+    })
+}
+
+fn materialize_opened_entries(entries: Vec<OpenedEntry>) -> anyhow::Result<Vec<OpenedSecret>> {
+    let mut opened = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            OpenedEntry::Plain(secret) => opened.push(secret),
+            OpenedEntry::Totp {
+                name,
+                spec,
+                min_ttl_secs,
+            } => {
+                let result = compute_totp_now(&spec, min_ttl_secs);
+                drop(spec);
+                match result {
+                    Ok(output) => opened.push(OpenedSecret {
+                        name,
+                        plaintext: Zeroizing::new(output.code.into_bytes()),
+                    }),
+                    Err(err) => {
+                        opened.zeroize();
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+    Ok(opened)
+}
+
+fn totp_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> anyhow::Result<u8> {
+    if !args.is_empty() {
+        bail!("totp reads its JSON request from stdin and takes no options");
+    }
+    let unlock = read_store_unlock(config, input)?;
+    let raw = read_json_input(input, "failed to read totp JSON from stdin")?;
+    let request: TotpRequest =
+        serde_json::from_slice(raw.as_slice()).context("totp JSON is invalid")?;
+    ensure_one_shot_standard_tier(request.tier)?;
+    validate_totp_min_ttl(request.min_ttl_secs, None)?;
+    let plaintext = open_one_shot_secret(
+        &request.name,
+        &request.envelope,
+        request.dek_blindbox.as_ref(),
+        request.approval.as_ref(),
+        &unlock,
+        None,
+    )
+    .with_context(|| format!("open failed for {}", request.name))?;
+    drop(unlock);
+    let spec = parse_totp_entry(plaintext, request.min_ttl_secs)?;
+    let output = compute_totp_now(&spec, request.min_ttl_secs)?;
+    drop(spec);
+    println!(
+        "{}",
+        serde_json::to_string(&output).context("failed to encode totp output")?
+    );
+    Ok(0)
 }
 
 fn default_fetch_inject() -> FetchInject {
@@ -1360,7 +1518,7 @@ fn validate_env_value(value: &[u8]) -> anyhow::Result<()> {
 fn open_env_secrets(
     secrets: Vec<EnvSecretInput>,
     unlock: &StoreUnlock,
-) -> anyhow::Result<Vec<OpenedSecret>> {
+) -> anyhow::Result<Vec<OpenedEntry>> {
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
     let master = load_existing_master_from_unlock(unlock)?;
@@ -1369,6 +1527,11 @@ fn open_env_secrets(
         validate_shell_name(&secret.env, "env var name")?;
         if !seen.insert(secret.env.clone()) {
             bail!("duplicate env var name");
+        }
+        if secret.totp {
+            validate_totp_min_ttl(secret.min_ttl_secs, None)?;
+        } else if secret.min_ttl_secs.is_some() {
+            bail!("min_ttl_secs is only valid when totp is true");
         }
         let plaintext = open_one_shot_secret(
             &secret.name,
@@ -1379,10 +1542,20 @@ fn open_env_secrets(
             Some(&master),
         )
         .with_context(|| format!("open failed for {}", secret.name))?;
-        opened.push(OpenedSecret {
-            name: secret.env,
-            plaintext,
-        });
+        if secret.totp {
+            let spec = parse_totp_entry(plaintext, secret.min_ttl_secs)
+                .with_context(|| format!("invalid TOTP seed for {}", secret.name))?;
+            opened.push(OpenedEntry::Totp {
+                name: secret.env,
+                spec,
+                min_ttl_secs: secret.min_ttl_secs,
+            });
+        } else {
+            opened.push(OpenedEntry::Plain(OpenedSecret {
+                name: secret.env,
+                plaintext,
+            }));
+        }
     }
     Ok(opened)
 }
@@ -1762,8 +1935,9 @@ fn deliver_inject_cmd(
         serde_json::from_slice(input.as_slice()).context("deliver inject JSON is invalid")?;
     let format = validate_inject_request(&inject.secrets, &inject.format)?;
 
-    let mut opened = open_named_secrets(inject.secrets, &unlock)?;
+    let entries = open_named_secrets(inject.secrets, &unlock)?;
     drop(unlock);
+    let mut opened = materialize_opened_entries(entries)?;
     let mut rendered = render_inject_file(&opened, &format)?;
     opened.zeroize();
     drop(opened);
@@ -1790,7 +1964,7 @@ fn validate_inject_request(secrets: &[NamedSecretInput], format: &str) -> anyhow
 fn open_named_secrets(
     secrets: Vec<NamedSecretInput>,
     unlock: &StoreUnlock,
-) -> anyhow::Result<Vec<OpenedSecret>> {
+) -> anyhow::Result<Vec<OpenedEntry>> {
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
     let master = load_existing_master_from_unlock(unlock)?;
@@ -1804,6 +1978,11 @@ fn open_named_secrets(
         if !seen.insert(target_name.clone()) {
             bail!("duplicate secret target name");
         }
+        if secret.totp {
+            validate_totp_min_ttl(secret.min_ttl_secs, None)?;
+        } else if secret.min_ttl_secs.is_some() {
+            bail!("min_ttl_secs is only valid when totp is true");
+        }
         let plaintext = open_one_shot_secret(
             &secret.name,
             &secret.envelope,
@@ -1813,10 +1992,20 @@ fn open_named_secrets(
             Some(&master),
         )
         .with_context(|| format!("open failed for {}", secret.name))?;
-        opened.push(OpenedSecret {
-            name: target_name,
-            plaintext,
-        });
+        if secret.totp {
+            let spec = parse_totp_entry(plaintext, secret.min_ttl_secs)
+                .with_context(|| format!("invalid TOTP seed for {}", secret.name))?;
+            opened.push(OpenedEntry::Totp {
+                name: target_name,
+                spec,
+                min_ttl_secs: secret.min_ttl_secs,
+            });
+        } else {
+            opened.push(OpenedEntry::Plain(OpenedSecret {
+                name: target_name,
+                plaintext,
+            }));
+        }
     }
     Ok(opened)
 }
@@ -3391,6 +3580,22 @@ enum AgentRequest {
     #[serde(rename = "deliver.inject")]
     DeliverInject(AgentInjectDeliverRequest),
     Sign(AgentSignRequest),
+    Totp(AgentTotpRequest),
+}
+
+#[cfg(unix)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentTotpRequest {
+    grant_id: String,
+    name: String,
+    #[serde(default = "default_secret_tier")]
+    tier: SecretTier,
+    envelope: Sealed,
+    #[serde(default)]
+    min_ttl_secs: Option<u64>,
+    #[serde(default, rename = "context")]
+    _context: Option<serde_json::Value>,
 }
 
 #[cfg(unix)]
@@ -3901,9 +4106,11 @@ fn handle_agent_frame_inner(
             reject_agent_env_one_shot_fields(&secrets)?;
             let scope = grant_key_from_id(grant_id)?;
             let needs_standard_master = secrets.iter().any(|s| s.tier == SecretTier::Standard);
-            let opened = open_with_grant(agent, &scope, needs_standard_master, |grant, master| {
-                open_env_secrets_for_agent(secrets, grant, master)
-            })?;
+            let entries =
+                open_with_grant(agent, &scope, needs_standard_master, |grant, master| {
+                    open_env_secrets_for_agent(secrets, grant, master)
+                })?;
+            let opened = materialize_opened_entries(entries)?;
             let command: Vec<OsString> = command.into_iter().map(OsString::from).collect();
             let exit_code = run_agent_child_with_opened_env(&command, opened, true)?;
             agent_ok(AgentRunOutput { exit_code })
@@ -3957,13 +4164,14 @@ fn handle_agent_frame_inner(
             reject_agent_named_one_shot_fields(&secrets)?;
             let format = validate_inject_request(&secrets, &format)?;
             let needs_standard_master = secrets.iter().any(|s| s.tier == SecretTier::Standard);
-            let mut rendered =
+            let entries =
                 open_with_grant(agent, &scope, needs_standard_master, |grant, master| {
-                    let mut opened = open_named_secrets_for_agent(secrets, grant, master)?;
-                    let rendered = render_inject_file(&opened, &format);
-                    opened.zeroize();
-                    rendered
+                    open_named_secrets_for_agent(secrets, grant, master)
                 })?;
+            let mut opened = materialize_opened_entries(entries)?;
+            let mut rendered = render_inject_file(&opened, &format)?;
+            opened.zeroize();
+            drop(opened);
             avault_store::atomic_write_secret_file(&path, rendered.as_slice())
                 .context("failed to write inject file")?;
             rendered.zeroize();
@@ -3986,6 +4194,32 @@ fn handle_agent_frame_inner(
                 )
             })?;
             agent_ok(sign_digest_with_key(scheme, &digest, key_plaintext)?)
+        }
+        AgentRequest::Totp(request) => {
+            let AgentTotpRequest {
+                grant_id,
+                name,
+                tier,
+                envelope,
+                min_ttl_secs,
+                _context: _,
+            } = request;
+            let scope = grant_key_from_id(grant_id)?;
+            validate_totp_min_ttl(min_ttl_secs, None)?;
+            let spec = open_with_grant(
+                agent,
+                &scope,
+                tier == SecretTier::Standard,
+                |grant, master| {
+                    let plaintext = open_agent_secret(&name, tier, &envelope, grant, master)
+                        .with_context(|| format!("open failed for {name}"))?;
+                    parse_totp_entry(plaintext, min_ttl_secs)
+                        .with_context(|| format!("invalid TOTP seed for {name}"))
+                },
+            )?;
+            let output = compute_totp_now(&spec, min_ttl_secs)?;
+            drop(spec);
+            agent_ok(output)
         }
     }
 }
@@ -4037,7 +4271,7 @@ fn open_env_secrets_for_agent(
     secrets: Vec<EnvSecretInput>,
     grant: &GrantEntry,
     standard_master: Option<&MasterKey>,
-) -> anyhow::Result<Vec<OpenedSecret>> {
+) -> anyhow::Result<Vec<OpenedEntry>> {
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
     for secret in secrets {
@@ -4049,6 +4283,11 @@ fn open_env_secrets_for_agent(
         if !seen.insert(secret.env.clone()) {
             bail!("duplicate env var name");
         }
+        if secret.totp {
+            validate_totp_min_ttl(secret.min_ttl_secs, None)?;
+        } else if secret.min_ttl_secs.is_some() {
+            bail!("min_ttl_secs is only valid when totp is true");
+        }
         let plaintext = open_agent_secret(
             &secret.name,
             secret.tier,
@@ -4057,10 +4296,20 @@ fn open_env_secrets_for_agent(
             standard_master,
         )
         .with_context(|| format!("open failed for {}", secret.name))?;
-        opened.push(OpenedSecret {
-            name: secret.env,
-            plaintext,
-        });
+        if secret.totp {
+            let spec = parse_totp_entry(plaintext, secret.min_ttl_secs)
+                .with_context(|| format!("invalid TOTP seed for {}", secret.name))?;
+            opened.push(OpenedEntry::Totp {
+                name: secret.env,
+                spec,
+                min_ttl_secs: secret.min_ttl_secs,
+            });
+        } else {
+            opened.push(OpenedEntry::Plain(OpenedSecret {
+                name: secret.env,
+                plaintext,
+            }));
+        }
     }
     Ok(opened)
 }
@@ -4070,7 +4319,7 @@ fn open_named_secrets_for_agent(
     secrets: Vec<NamedSecretInput>,
     grant: &GrantEntry,
     standard_master: Option<&MasterKey>,
-) -> anyhow::Result<Vec<OpenedSecret>> {
+) -> anyhow::Result<Vec<OpenedEntry>> {
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
     for secret in secrets {
@@ -4086,6 +4335,11 @@ fn open_named_secrets_for_agent(
         if !seen.insert(target_name.clone()) {
             bail!("duplicate secret target name");
         }
+        if secret.totp {
+            validate_totp_min_ttl(secret.min_ttl_secs, None)?;
+        } else if secret.min_ttl_secs.is_some() {
+            bail!("min_ttl_secs is only valid when totp is true");
+        }
         let plaintext = open_agent_secret(
             &secret.name,
             secret.tier,
@@ -4094,10 +4348,20 @@ fn open_named_secrets_for_agent(
             standard_master,
         )
         .with_context(|| format!("open failed for {}", secret.name))?;
-        opened.push(OpenedSecret {
-            name: target_name,
-            plaintext,
-        });
+        if secret.totp {
+            let spec = parse_totp_entry(plaintext, secret.min_ttl_secs)
+                .with_context(|| format!("invalid TOTP seed for {}", secret.name))?;
+            opened.push(OpenedEntry::Totp {
+                name: target_name,
+                spec,
+                min_ttl_secs: secret.min_ttl_secs,
+            });
+        } else {
+            opened.push(OpenedEntry::Plain(OpenedSecret {
+                name: target_name,
+                plaintext,
+            }));
+        }
     }
     Ok(opened)
 }
