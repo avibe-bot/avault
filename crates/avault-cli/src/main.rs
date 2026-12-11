@@ -3466,6 +3466,12 @@ struct CachedMaster {
     last_used: Instant,
 }
 
+#[cfg(unix)]
+struct CachedMasterState {
+    entry: Option<CachedMaster>,
+    closed: bool,
+}
+
 /// The resident agent's standard master.
 ///
 /// Requests that need it share one cached copy; concurrent cold loads share one store access.
@@ -3477,7 +3483,7 @@ struct AgentMasterCache {
     idle_timeout: Duration,
     /// Read only inside the `cached` critical section (see `lock_cached`).
     clock: AgentClock,
-    cached: Mutex<Option<CachedMaster>>,
+    cached: Mutex<CachedMasterState>,
     loading: Mutex<()>,
 }
 
@@ -3491,7 +3497,10 @@ impl AgentMasterCache {
             source,
             idle_timeout,
             clock: Box::new(Instant::now),
-            cached: Mutex::new(None),
+            cached: Mutex::new(CachedMasterState {
+                entry: None,
+                closed: false,
+            }),
             loading: Mutex::new(()),
         }
     }
@@ -3504,9 +3513,15 @@ impl AgentMasterCache {
 
     // Only a seal may initialize an empty store. Reads must never create a replacement key.
     fn get_for(&self, create: bool) -> anyhow::Result<Arc<MasterKey>> {
-        let loader = match &self.source {
-            AgentMasterSource::Unlocked(master) => return Ok(Arc::clone(master)),
-            AgentMasterSource::Store(loader) => loader,
+        if let AgentMasterSource::Unlocked(master) = &self.source {
+            let (cached, _) = self.lock_cached()?;
+            if cached.closed {
+                bail!("agent is shutting down");
+            }
+            return Ok(Arc::clone(master));
+        }
+        let AgentMasterSource::Store(loader) = &self.source else {
+            unreachable!("handled Unlocked variant above");
         };
         if let Some(master) = self.use_cached()? {
             return Ok(master);
@@ -3517,7 +3532,13 @@ impl AgentMasterCache {
         }
         let master = Arc::new(loader(create).context("failed to load standard master key")?);
         let (mut cached, now) = self.lock_cached()?;
-        *cached = Some(CachedMaster {
+        if cached.closed {
+            // Shutdown started while the store load was in flight; drop without caching.
+            drop(cached);
+            drop(master);
+            bail!("agent is shutting down");
+        }
+        cached.entry = Some(CachedMaster {
             key: Arc::clone(&master),
             last_used: now,
         });
@@ -3527,16 +3548,19 @@ impl AgentMasterCache {
     /// Drop a store-loaded master that has not been used for the idle timeout.
     fn purge(&self) -> anyhow::Result<()> {
         let (mut cached, now) = self.lock_cached()?;
-        self.expire(&mut cached, now);
+        self.expire(&mut cached.entry, now);
         Ok(())
     }
 
     fn use_cached(&self) -> anyhow::Result<Option<Arc<MasterKey>>> {
         let (mut cached, now) = self.lock_cached()?;
-        self.expire(&mut cached, now);
-        Ok(cached.as_mut().map(|cached| {
-            cached.last_used = now;
-            Arc::clone(&cached.key)
+        if cached.closed {
+            bail!("agent is shutting down");
+        }
+        self.expire(&mut cached.entry, now);
+        Ok(cached.entry.as_mut().map(|entry| {
+            entry.last_used = now;
+            Arc::clone(&entry.key)
         }))
     }
 
@@ -3549,15 +3573,16 @@ impl AgentMasterCache {
         }
     }
 
-    /// Drop a store-loaded master immediately (e.g. when the agent is exiting).
-    fn clear(&self) {
+    /// Permanently close the cache and drop any cached master immediately on shutdown.
+    fn close(&self) {
         let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        *cached = None;
+        cached.closed = true;
+        cached.entry = None;
     }
 
     /// Lock the cache, then read the clock inside the critical section. Updates are therefore
     /// applied in time order: a stale reading can never overwrite a newer `last_used`.
-    fn lock_cached(&self) -> anyhow::Result<(MutexGuard<'_, Option<CachedMaster>>, Instant)> {
+    fn lock_cached(&self) -> anyhow::Result<(MutexGuard<'_, CachedMasterState>, Instant)> {
         let cached = self
             .cached
             .lock()
@@ -3612,7 +3637,7 @@ impl AgentShared {
         state.shutting_down = true;
         state.grants.clear();
         drop(state);
-        self.master.clear();
+        self.master.close();
     }
 }
 
@@ -3983,10 +4008,13 @@ fn run_agent_connection(mut stream: UnixStream, agent: &AgentShared) -> anyhow::
         if agent.is_shutting_down() {
             return Ok(());
         }
-        let frame = match read_agent_frame(&mut stream) {
+        let frame = match read_agent_frame(&mut stream, &agent.shutting_down) {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(()),
             Err(err) => {
+                if agent.is_shutting_down() {
+                    return Ok(());
+                }
                 let _ = write_agent_error_frame(&mut stream, &err);
                 return Err(err);
             }
@@ -4000,10 +4028,15 @@ fn run_agent_connection(mut stream: UnixStream, agent: &AgentShared) -> anyhow::
     }
 }
 
+// Idle connections wake within AGENT_POLL_INTERVAL (200ms) once shutting_down is set;
+// this upper bound lets already-admitted short commits (such as deliver.inject temp-file
+// fsync/rename) finish cleanly so destructors and zeroization run deterministically.
 #[cfg(unix)]
-const AGENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const AGENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const AGENT_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+#[cfg(unix)]
+static BIND_SOCKET_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4052,17 +4085,30 @@ fn bind_agent_socket(path: &Path) -> anyhow::Result<(UnixListener, BoundSocketId
         Err(err) => return Err(err).context("failed to inspect agent socket path"),
     }
 
-    let listener = UnixListener::bind(path).context("failed to bind agent socket")?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .context("failed to secure agent socket")?;
-    let bound_meta = fs::symlink_metadata(path).context("failed to inspect bound agent socket")?;
-    if !bound_meta.file_type().is_socket() {
-        bail!("bound agent socket path is not a socket");
-    }
-    let bound_id = BoundSocketId {
-        dev: bound_meta.dev(),
-        ino: bound_meta.ino(),
-    };
+    // Bind a private temporary sibling socket, inspect its (dev, ino) before
+    // publishing, and publish atomically with hard_link so a concurrent rotation
+    // can never cause us to record a replacement listener's socket identity.
+    let seq = BIND_SOCKET_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".a{:x}.{:x}", std::process::id(), seq));
+    let _ = fs::remove_file(&tmp_path);
+    let listener = UnixListener::bind(&tmp_path).context("failed to bind agent socket")?;
+    let publish = (|| -> anyhow::Result<BoundSocketId> {
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+            .context("failed to secure agent socket")?;
+        let bound_meta =
+            fs::symlink_metadata(&tmp_path).context("failed to inspect bound agent socket")?;
+        if !bound_meta.file_type().is_socket() {
+            bail!("bound agent socket path is not a socket");
+        }
+        let bound_id = BoundSocketId {
+            dev: bound_meta.dev(),
+            ino: bound_meta.ino(),
+        };
+        fs::hard_link(&tmp_path, path).context("failed to publish agent socket")?;
+        Ok(bound_id)
+    })();
+    let _ = fs::remove_file(&tmp_path);
+    let bound_id = publish?;
     Ok((listener, bound_id))
 }
 
@@ -4643,11 +4689,20 @@ fn open_signing_key_with_grant(
 }
 
 #[cfg(unix)]
-fn read_agent_frame(stream: &mut UnixStream) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
+fn read_agent_frame(
+    stream: &mut UnixStream,
+    shutting_down: &AtomicBool,
+) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
     let mut len_buf = [0u8; 4];
-    match read_exact_agent(stream, &mut len_buf) {
+    match read_exact_agent(stream, &mut len_buf, shutting_down) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::Interrupted
+                && shutting_down.load(Ordering::Acquire) =>
+        {
+            return Ok(None);
+        }
         Err(err) => return Err(err).context("failed to read agent frame length"),
     }
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -4655,17 +4710,28 @@ fn read_agent_frame(stream: &mut UnixStream) -> anyhow::Result<Option<Zeroizing<
         bail!("agent frame size is invalid");
     }
     let mut frame = Zeroizing::new(vec![0u8; len]);
-    read_exact_agent(stream, frame.as_mut_slice()).context("failed to read agent frame")?;
+    read_exact_agent(stream, frame.as_mut_slice(), shutting_down)
+        .context("failed to read agent frame")?;
     Ok(Some(frame))
 }
 
 #[cfg(unix)]
-fn read_exact_agent(stream: &mut UnixStream, mut buf: &mut [u8]) -> io::Result<()> {
+fn read_exact_agent(
+    stream: &mut UnixStream,
+    mut buf: &mut [u8],
+    shutting_down: &AtomicBool,
+) -> io::Result<()> {
     let read_deadline = Instant::now()
         + Duration::from_millis(
             AGENT_POLL_INTERVAL.as_millis() as u64 * u64::from(MAX_AGENT_READ_TIMEOUTS),
         );
     while !buf.is_empty() {
+        if shutting_down.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "agent is shutting down",
+            ));
+        }
         match stream.read(buf) {
             Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
@@ -4676,6 +4742,12 @@ fn read_exact_agent(stream: &mut UnixStream, mut buf: &mut [u8]) -> io::Result<(
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::TimedOut =>
             {
+                if shutting_down.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "agent is shutting down",
+                    ));
+                }
                 if Instant::now() >= read_deadline {
                     return Err(std::io::ErrorKind::TimedOut.into());
                 }
@@ -4955,7 +5027,14 @@ mod tests {
 
         /// Pretend the cached master was last used `age` ago.
         fn age_cached_master(cache: &AgentMasterCache, age: Duration) {
-            cache.cached.lock().unwrap().as_mut().unwrap().last_used = Instant::now() - age;
+            cache
+                .cached
+                .lock()
+                .unwrap()
+                .entry
+                .as_mut()
+                .unwrap()
+                .last_used = Instant::now() - age;
         }
 
         fn agent_with(source: AgentMasterSource) -> Arc<AgentShared> {
@@ -5556,8 +5635,17 @@ mod tests {
 
             // Both requests are inside network I/O. Neither holds a DEK or master handle, so
             // revocation and idle expiry zeroize those pages now, not after the fetch returns.
-            let master_page =
-                Arc::downgrade(&agent.master.cached.lock().unwrap().as_ref().unwrap().key);
+            let master_page = Arc::downgrade(
+                &agent
+                    .master
+                    .cached
+                    .lock()
+                    .unwrap()
+                    .entry
+                    .as_ref()
+                    .unwrap()
+                    .key,
+            );
             assert_eq!(master_page.strong_count(), 1);
             let revoked = frame(
                 &agent,
@@ -5728,6 +5816,41 @@ mod tests {
         };
 
         assert!(err.to_string().contains("grant is missing or expired"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn master_cache_close_rejects_inflight_loader_result() {
+        use std::sync::mpsc;
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let cache = Arc::new(AgentMasterCache::new(
+            AgentMasterSource::Store(Box::new(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+                MasterKey::from_bytes(&[7u8; 32])
+            })),
+            Duration::from_secs(60),
+        ));
+
+        let cache_for_loader = Arc::clone(&cache);
+        let loader_thread = std::thread::spawn(move || cache_for_loader.get());
+        entered_rx.recv().unwrap();
+
+        // Close the cache while the loader is mid-flight.
+        cache.close();
+        release_tx.send(()).unwrap();
+
+        let err = match loader_thread.join().unwrap() {
+            Ok(_) => panic!("closed master cache must reject in-flight loader"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("agent is shutting down"));
+        let state = cache.cached.lock().unwrap();
+        assert!(state.closed);
+        assert!(state.entry.is_none());
     }
 
     #[cfg(unix)]

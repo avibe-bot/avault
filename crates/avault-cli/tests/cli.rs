@@ -5063,6 +5063,46 @@ fn superseded_agent_exits_cleanly_without_touching_replacement_socket() {
     let _ = new_agent.wait();
 }
 
+#[cfg(unix)]
+#[test]
+fn superseded_agent_exits_promptly_even_with_idle_open_client_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let socket = run_dir.join("avault.sock");
+    let mut agent = spawn_agent(&socket, 3600);
+    let mut kept_open = connect_agent(&socket);
+    let pubkey = agent_request(&mut kept_open, serde_json::json!({"type": "pubkey"}));
+    assert_eq!(pubkey["ok"], true, "{pubkey}");
+
+    // Keep the authenticated stream open while unlinking the socket.
+    // The worker blocked in read_exact_agent must wake up on shutdown rather than
+    // holding Arc<AgentShared> across the full 6-second read timeout.
+    std::fs::remove_file(&socket).unwrap();
+
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = agent.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent did not exit promptly while an idle client connection remained open"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(
+        status.success(),
+        "expected clean exit 0 with idle open client, got {status}"
+    );
+    drop(kept_open);
+}
+
 const PYTHON_AAD_REFERENCE: &str = r#"
 import base64, json, os, sys
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
