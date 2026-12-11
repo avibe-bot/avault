@@ -4967,6 +4967,102 @@ fn solana_protected_grants_and_signatures_are_refused_before_key_open() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn agent_exits_cleanly_when_socket_is_unlinked() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let socket = run_dir.join("avault.sock");
+    let mut agent = spawn_agent(&socket, 3600);
+    let mut stream = connect_agent(&socket);
+    let pubkey = agent_request(&mut stream, serde_json::json!({"type": "pubkey"}));
+    assert_eq!(pubkey["ok"], true, "{pubkey}");
+    drop(stream);
+
+    // Unlink the socket path: the orphaned agent must detect socket loss and exit cleanly.
+    std::fs::remove_file(&socket).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = agent.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent did not exit after its socket was unlinked"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(
+        status.success(),
+        "expected clean exit 0 after socket unlink, got {status}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn superseded_agent_exits_cleanly_without_touching_replacement_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let socket = run_dir.join("avault.sock");
+    let mut old_agent = spawn_agent(&socket, 3600);
+    let mut stream1 = connect_agent(&socket);
+    let pub1 = agent_request(&mut stream1, serde_json::json!({"type": "pubkey"}));
+    assert_eq!(pub1["ok"], true, "{pub1}");
+    let fp1 = pub1["result"]["fingerprint"].as_str().unwrap().to_string();
+    drop(stream1);
+
+    // Simulate rotation: unlink the socket and immediately start a replacement agent on the same path.
+    std::fs::remove_file(&socket).unwrap();
+    let mut new_agent = spawn_agent(&socket, 3600);
+    let mut stream2 = connect_agent(&socket);
+    let pub2 = agent_request(&mut stream2, serde_json::json!({"type": "pubkey"}));
+    assert_eq!(pub2["ok"], true, "{pub2}");
+    let fp2 = pub2["result"]["fingerprint"].as_str().unwrap().to_string();
+    assert_ne!(fp1, fp2);
+    drop(stream2);
+
+    // Old superseded agent must exit cleanly with status 0.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = old_agent.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "superseded agent did not exit after replacement agent bound the socket"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(
+        status.success(),
+        "expected clean exit 0 for superseded agent, got {status}"
+    );
+
+    // Replacement agent and its socket must remain intact and responsive.
+    assert!(new_agent.try_wait().unwrap().is_none());
+    let mut stream3 = UnixStream::connect(&socket).unwrap();
+    let pub3 = agent_request(&mut stream3, serde_json::json!({"type": "pubkey"}));
+    assert_eq!(pub3["ok"], true, "{pub3}");
+    assert_eq!(pub3["result"]["fingerprint"].as_str().unwrap(), fp2);
+    drop(stream3);
+
+    let _ = new_agent.kill();
+    let _ = new_agent.wait();
+}
+
 const PYTHON_AAD_REFERENCE: &str = r#"
 import base64, json, os, sys
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM

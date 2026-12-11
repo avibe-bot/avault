@@ -3544,6 +3544,12 @@ impl AgentMasterCache {
         }
     }
 
+    /// Drop a store-loaded master immediately (e.g. when the agent is exiting).
+    fn clear(&self) {
+        let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        *cached = None;
+    }
+
     /// Lock the cache, then read the clock inside the critical section. Updates are therefore
     /// applied in time order: a stale reading can never overwrite a newer `last_used`.
     fn lock_cached(&self) -> anyhow::Result<(MutexGuard<'_, Option<CachedMaster>>, Instant)> {
@@ -3583,6 +3589,15 @@ impl AgentShared {
     fn purge(&self) -> anyhow::Result<()> {
         self.state()?.purge();
         self.master.purge()
+    }
+
+    /// Drop cached grants, nonces, and store-loaded master immediately on shutdown.
+    fn clear_all(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.grants.clear();
+        state.used_grant_nonces.clear();
+        drop(state);
+        self.master.clear();
     }
 }
 
@@ -3647,6 +3662,10 @@ impl AgentAdmission {
             }
         }
         None
+    }
+
+    fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
     }
 }
 
@@ -3838,7 +3857,7 @@ fn run_agent(options: AgentOptions, input: &mut impl Read) -> anyhow::Result<u8>
         }))
     };
     let keypair = avault_core::generate_blind_box_keypair();
-    let listener = bind_agent_socket(&options.socket_path)?;
+    let (listener, bound_id) = bind_agent_socket(&options.socket_path)?;
     listener
         .set_nonblocking(true)
         .context("failed to configure agent socket")?;
@@ -3846,6 +3865,16 @@ fn run_agent(options: AgentOptions, input: &mut impl Read) -> anyhow::Result<u8>
     let admission = AgentAdmission::new(MAX_AGENT_CONNECTIONS);
 
     loop {
+        if agent_socket_is_superseded(&options.socket_path, bound_id) {
+            // Stop accepting on the orphaned listener without touching the path
+            // (which may already belong to a replacement agent), clear cached
+            // secrets, wait briefly for in-flight workers, and exit cleanly so
+            // key material drops and zeroizes.
+            drop(listener);
+            agent.clear_all();
+            drain_agent_workers(&admission, AGENT_DRAIN_TIMEOUT);
+            return Ok(0);
+        }
         agent.purge()?;
         match listener.accept() {
             Ok((stream, _)) => {
@@ -3951,7 +3980,40 @@ fn run_agent_connection(mut stream: UnixStream, agent: &AgentShared) -> anyhow::
 }
 
 #[cfg(unix)]
-fn bind_agent_socket(path: &Path) -> anyhow::Result<UnixListener> {
+const AGENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const AGENT_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundSocketId {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn agent_socket_is_superseded(path: &Path, expected: BoundSocketId) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            !(metadata.file_type().is_socket()
+                && metadata.dev() == expected.dev
+                && metadata.ino() == expected.ino)
+        }
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(unix)]
+fn drain_agent_workers(admission: &AgentAdmission, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while admission.active_count() > 0 && Instant::now() < deadline {
+        std::thread::sleep(AGENT_DRAIN_POLL_INTERVAL);
+    }
+}
+
+#[cfg(unix)]
+fn bind_agent_socket(path: &Path) -> anyhow::Result<(UnixListener, BoundSocketId)> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -3972,7 +4034,15 @@ fn bind_agent_socket(path: &Path) -> anyhow::Result<UnixListener> {
     let listener = UnixListener::bind(path).context("failed to bind agent socket")?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .context("failed to secure agent socket")?;
-    Ok(listener)
+    let bound_meta = fs::symlink_metadata(path).context("failed to inspect bound agent socket")?;
+    if !bound_meta.file_type().is_socket() {
+        bail!("bound agent socket path is not a socket");
+    }
+    let bound_id = BoundSocketId {
+        dev: bound_meta.dev(),
+        ino: bound_meta.ino(),
+    };
+    Ok((listener, bound_id))
 }
 
 #[cfg(unix)]
@@ -5631,6 +5701,36 @@ mod tests {
         };
 
         assert!(err.to_string().contains("grant is missing or expired"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_socket_is_superseded_tracks_bound_inode_and_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("run");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = sock_dir.join("avault.sock");
+
+        let (listener1, bound1) = bind_agent_socket(&sock_path).unwrap();
+        assert!(!agent_socket_is_superseded(&sock_path, bound1));
+
+        // Unlinking marks the bound listener superseded.
+        fs::remove_file(&sock_path).unwrap();
+        assert!(agent_socket_is_superseded(&sock_path, bound1));
+
+        // Replacing with a regular file also marks it superseded.
+        fs::write(&sock_path, b"not-a-socket").unwrap();
+        assert!(agent_socket_is_superseded(&sock_path, bound1));
+        fs::remove_file(&sock_path).unwrap();
+
+        // Binding a fresh replacement socket gives a new inode: old is superseded, new is not.
+        let (listener2, bound2) = bind_agent_socket(&sock_path).unwrap();
+        assert!(agent_socket_is_superseded(&sock_path, bound1));
+        assert!(!agent_socket_is_superseded(&sock_path, bound2));
+
+        drop(listener2);
+        drop(listener1);
     }
 
     #[test]
