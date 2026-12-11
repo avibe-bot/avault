@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::str::FromStr;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(unix)]
@@ -3370,6 +3370,7 @@ struct AgentState {
     used_grant_nonces: HashMap<Vec<u8>, Instant>,
     last_activity: Instant,
     idle_timeout: Duration,
+    shutting_down: bool,
 }
 
 #[cfg(unix)]
@@ -3380,6 +3381,7 @@ impl AgentState {
             used_grant_nonces: HashMap::new(),
             last_activity: Instant::now(),
             idle_timeout,
+            shutting_down: false,
         }
     }
 
@@ -3423,6 +3425,9 @@ impl AgentState {
         grant: GrantEntry,
         nonces: Vec<(Vec<u8>, Instant)>,
     ) -> anyhow::Result<()> {
+        if self.shutting_down {
+            bail!("agent is shutting down");
+        }
         self.purge();
         let now = Instant::now();
         // Opening the DEK blind boxes takes time; the TTL or approval deadline may have passed.
@@ -3567,6 +3572,7 @@ struct AgentShared {
     keypair: BlindBoxKeypair,
     state: Mutex<AgentState>,
     master: AgentMasterCache,
+    shutting_down: AtomicBool,
 }
 
 #[cfg(unix)]
@@ -3576,7 +3582,12 @@ impl AgentShared {
             keypair,
             state: Mutex::new(AgentState::new(idle_timeout)),
             master: AgentMasterCache::new(source, idle_timeout),
+            shutting_down: AtomicBool::new(false),
         }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     fn state(&self) -> anyhow::Result<MutexGuard<'_, AgentState>> {
@@ -3591,11 +3602,15 @@ impl AgentShared {
         self.master.purge()
     }
 
-    /// Drop cached grants, nonces, and store-loaded master immediately on shutdown.
-    fn clear_all(&self) {
+    /// Reject further requests and drop cached grants and store-loaded master on shutdown.
+    ///
+    /// Consumed approval nonces stay intact until `AgentShared` drops after all workers finish so
+    /// an already-connected client can never replay a consumed approval during shutdown drain.
+    fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.shutting_down = true;
         state.grants.clear();
-        state.used_grant_nonces.clear();
         drop(state);
         self.master.clear();
     }
@@ -3867,11 +3882,11 @@ fn run_agent(options: AgentOptions, input: &mut impl Read) -> anyhow::Result<u8>
     loop {
         if agent_socket_is_superseded(&options.socket_path, bound_id) {
             // Stop accepting on the orphaned listener without touching the path
-            // (which may already belong to a replacement agent), clear cached
-            // secrets, wait briefly for in-flight workers, and exit cleanly so
-            // key material drops and zeroizes.
+            // (which may already belong to a replacement agent), reject new
+            // frames on existing connections while keeping replay nonces intact
+            // until workers drain, then exit cleanly so key material drops.
             drop(listener);
-            agent.clear_all();
+            agent.begin_shutdown();
             drain_agent_workers(&admission, AGENT_DRAIN_TIMEOUT);
             return Ok(0);
         }
@@ -3965,6 +3980,9 @@ fn run_agent_connection(mut stream: UnixStream, agent: &AgentShared) -> anyhow::
         err
     })?;
     loop {
+        if agent.is_shutting_down() {
+            return Ok(());
+        }
         let frame = match read_agent_frame(&mut stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(()),
@@ -3976,6 +3994,9 @@ fn run_agent_connection(mut stream: UnixStream, agent: &AgentShared) -> anyhow::
         let response = handle_agent_frame(frame.as_slice(), agent);
         drop(frame);
         write_agent_frame(&mut stream, &response)?;
+        if agent.is_shutting_down() {
+            return Ok(());
+        }
     }
 }
 
@@ -4114,6 +4135,12 @@ fn validate_agent_home_ancestors(parent: &Path) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 fn handle_agent_frame(frame: &[u8], agent: &AgentShared) -> Zeroizing<Vec<u8>> {
+    if agent.is_shutting_down() {
+        return Zeroizing::new(
+            serde_json::to_vec(&agent_error_response(&anyhow!("agent is shutting down")))
+                .expect("agent error response serializes"),
+        );
+    }
     let response = system::agent::dispatch(frame, agent).and_then(|system| match system {
         Some(bytes) => Ok(bytes),
         None => Ok(Zeroizing::new(serde_json::to_vec(
@@ -5701,6 +5728,67 @@ mod tests {
         };
 
         assert!(err.to_string().contains("grant is missing or expired"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn begin_shutdown_preserves_replay_protection_and_rejects_new_grants() {
+        let keypair = avault_core::generate_blind_box_keypair();
+        let source = AgentMasterSource::Store(Box::new(|_| bail!("unused")));
+        let agent = AgentShared::new(keypair, source, Duration::from_secs(60));
+        let nonce = b"consumed-nonce-16".to_vec();
+        let future = Instant::now() + Duration::from_secs(60);
+        let scope = GrantKey {
+            grant_id: "g-1".to_string(),
+        };
+        agent
+            .state()
+            .unwrap()
+            .publish_grant(
+                scope.clone(),
+                GrantEntry {
+                    expires_at: future,
+                    deks: HashMap::new(),
+                },
+                vec![(nonce.clone(), future)],
+            )
+            .unwrap();
+
+        agent.begin_shutdown();
+
+        assert!(agent.is_shutting_down());
+        {
+            let state = agent.state().unwrap();
+            assert!(state.grants.is_empty());
+            assert!(
+                state.used_grant_nonces.contains_key(&nonce),
+                "consumed approval nonces must remain intact during shutdown drain"
+            );
+        }
+
+        // Publishing any grant (including a replay of the consumed nonce) must fail.
+        let err = agent
+            .state()
+            .unwrap()
+            .publish_grant(
+                scope,
+                GrantEntry {
+                    expires_at: future,
+                    deks: HashMap::new(),
+                },
+                vec![(nonce, future)],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("agent is shutting down"));
+
+        // Any new frame dispatched on an existing connection must also be rejected.
+        let raw_resp = handle_agent_frame(br#"{"type":"pubkey"}"#, &agent);
+        let parsed: serde_json::Value = serde_json::from_slice(raw_resp.as_slice()).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert!(parsed["error"]
+            .as_str()
+            .unwrap()
+            .contains("agent is shutting down"));
     }
 
     #[cfg(unix)]
