@@ -25,6 +25,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -3598,6 +3600,17 @@ struct AgentShared {
     state: Mutex<AgentState>,
     master: AgentMasterCache,
     shutting_down: AtomicBool,
+    critical_commits: AtomicUsize,
+}
+
+#[cfg(unix)]
+struct CriticalCommitGuard<'a>(&'a AgentShared);
+
+#[cfg(unix)]
+impl Drop for CriticalCommitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.critical_commits.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[cfg(unix)]
@@ -3608,11 +3621,28 @@ impl AgentShared {
             state: Mutex::new(AgentState::new(idle_timeout)),
             master: AgentMasterCache::new(source, idle_timeout),
             shutting_down: AtomicBool::new(false),
+            critical_commits: AtomicUsize::new(0),
         }
     }
 
     fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Enter a short filesystem commit phase (e.g. `deliver.inject` atomic write/fsync/rename)
+    /// that must finish cleanly so no temporary plaintext file is left behind if shutdown starts.
+    fn begin_critical_commit(&self) -> Option<CriticalCommitGuard<'_>> {
+        self.critical_commits.fetch_add(1, Ordering::SeqCst);
+        let guard = CriticalCommitGuard(self);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            drop(guard);
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn critical_commit_count(&self) -> usize {
+        self.critical_commits.load(Ordering::SeqCst)
     }
 
     fn state(&self) -> anyhow::Result<MutexGuard<'_, AgentState>> {
@@ -3632,7 +3662,7 @@ impl AgentShared {
     /// Consumed approval nonces stay intact until `AgentShared` drops after all workers finish so
     /// an already-connected client can never replay a consumed approval during shutdown drain.
     fn begin_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Release);
+        self.shutting_down.store(true, Ordering::SeqCst);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.shutting_down = true;
         state.grants.clear();
@@ -3912,7 +3942,7 @@ fn run_agent(options: AgentOptions, input: &mut impl Read) -> anyhow::Result<u8>
             // until workers drain, then exit cleanly so key material drops.
             drop(listener);
             agent.begin_shutdown();
-            drain_agent_workers(&admission, AGENT_DRAIN_TIMEOUT);
+            drain_agent_workers(&admission, &agent, AGENT_DRAIN_TIMEOUT);
             return Ok(0);
         }
         agent.purge()?;
@@ -4059,15 +4089,34 @@ fn agent_socket_is_superseded(path: &Path, expected: BoundSocketId) -> bool {
 }
 
 #[cfg(unix)]
-fn drain_agent_workers(admission: &AgentAdmission, timeout: Duration) {
+fn drain_agent_workers(admission: &AgentAdmission, agent: &AgentShared, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while admission.active_count() > 0 && Instant::now() < deadline {
         std::thread::sleep(AGENT_DRAIN_POLL_INTERVAL);
     }
+    // Never exit mid-atomic-write of a secret file even if the general drain deadline passed:
+    // wait for any already-started critical commit to finish renaming or unlinking its temp file.
+    while agent.critical_commit_count() > 0 {
+        std::thread::sleep(AGENT_DRAIN_POLL_INTERVAL);
+    }
+}
+
+// Conservative POSIX sun_path byte budgets (excluding trailing NUL): 103 on macOS/BSD (104-byte
+// sun_path) and 107 on Linux (108-byte sun_path).
+#[cfg(unix)]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+
+#[cfg(unix)]
+fn validate_unix_socket_path_len(path: &Path) -> anyhow::Result<()> {
+    if path.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        bail!("agent socket path exceeds maximum Unix socket address length");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
 fn bind_agent_socket(path: &Path) -> anyhow::Result<(UnixListener, BoundSocketId)> {
+    validate_unix_socket_path_len(path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -4085,13 +4134,35 @@ fn bind_agent_socket(path: &Path) -> anyhow::Result<(UnixListener, BoundSocketId
         Err(err) => return Err(err).context("failed to inspect agent socket path"),
     }
 
-    // Bind a private temporary sibling socket, inspect its (dev, ino) before
-    // publishing, and publish atomically with hard_link so a concurrent rotation
-    // can never cause us to record a replacement listener's socket identity.
-    let seq = BIND_SOCKET_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".a{:x}.{:x}", std::process::id(), seq));
-    let _ = fs::remove_file(&tmp_path);
-    let listener = UnixListener::bind(&tmp_path).context("failed to bind agent socket")?;
+    // Bind a fresh, uncolliding private sibling socket without ever unlinking an unowned
+    // entry, inspect its (dev, ino) before publishing, and publish atomically via hard_link.
+    let mut listener = None;
+    let mut tmp_path = PathBuf::new();
+    for attempt in 0..64 {
+        let seq = BIND_SOCKET_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let short_name = if attempt < 26 {
+            format!(".{}", (b'a' + attempt as u8) as char)
+        } else {
+            format!(".s{:x}", seq)
+        };
+        let candidate = parent.join(short_name);
+        if candidate.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+            bail!("agent socket parent directory is too long to stage socket safely");
+        }
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        match UnixListener::bind(&candidate) {
+            Ok(bound) => {
+                tmp_path = candidate;
+                listener = Some(bound);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(err) => return Err(err).context("failed to bind agent socket"),
+        }
+    }
+    let listener = listener.context("failed to allocate staging socket path")?;
     let publish = (|| -> anyhow::Result<BoundSocketId> {
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
             .context("failed to secure agent socket")?;
@@ -4407,8 +4478,13 @@ fn handle_agent_frame_inner(
             let mut rendered = render_inject_file(&opened, &format)?;
             opened.zeroize();
             drop(opened);
+            let Some(_commit_guard) = agent.begin_critical_commit() else {
+                rendered.zeroize();
+                bail!("agent is shutting down");
+            };
             avault_store::atomic_write_secret_file(&path, rendered.as_slice())
                 .context("failed to write inject file")?;
+            drop(_commit_guard);
             rendered.zeroize();
             agent_ok(serde_json::json!({ "ok": true }))
         }
@@ -5816,6 +5892,65 @@ mod tests {
         };
 
         assert!(err.to_string().contains("grant is missing or expired"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_agent_socket_preserves_existing_sibling_and_enforces_address_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("run");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Pre-existing `.a` sibling must never be deleted when staging a socket bind.
+        let unowned_sibling = sock_dir.join(".a");
+        fs::write(&unowned_sibling, b"keep-me").unwrap();
+        let sock_path = sock_dir.join("avault.sock");
+        let (listener, _bound) = bind_agent_socket(&sock_path).unwrap();
+        assert_eq!(fs::read(&unowned_sibling).unwrap(), b"keep-me");
+        drop(listener);
+
+        // Requested socket paths exceeding sun_path limit must fail before publication.
+        let overlong = sock_dir.join("x".repeat(MAX_UNIX_SOCKET_PATH_BYTES + 10));
+        let err = match bind_agent_socket(&overlong) {
+            Ok(_) => panic!("overlong Unix socket path must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err
+            .to_string()
+            .contains("maximum Unix socket address length"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drain_agent_workers_waits_for_critical_commit_past_deadline() {
+        use std::sync::mpsc;
+
+        let keypair = avault_core::generate_blind_box_keypair();
+        let source = AgentMasterSource::Store(Box::new(|_| bail!("unused")));
+        let agent = Arc::new(AgentShared::new(keypair, source, Duration::from_secs(60)));
+        let admission = AgentAdmission::new(4);
+
+        let guard = agent
+            .begin_critical_commit()
+            .expect("active agent accepts commit");
+        agent.begin_shutdown();
+        // New critical commits after begin_shutdown() must be rejected.
+        assert!(agent.begin_critical_commit().is_none());
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let agent_drain = Arc::clone(&agent);
+        let admission_drain = Arc::clone(&admission);
+        let drainer = std::thread::spawn(move || {
+            drain_agent_workers(&admission_drain, &agent_drain, Duration::from_millis(10));
+            done_tx.send(()).unwrap();
+        });
+
+        // Drain must still wait past the 10ms general timeout while the critical commit is held.
+        assert!(done_rx.recv_timeout(Duration::from_millis(80)).is_err());
+        drop(guard);
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        drainer.join().unwrap();
     }
 
     #[cfg(unix)]
