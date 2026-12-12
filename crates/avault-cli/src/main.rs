@@ -88,6 +88,8 @@ const FETCH_REDACTION: &str = "[avault-redacted]";
 const MAX_TOTP_MIN_TTL_SECS: u64 = 60;
 const MAX_TOTP_BATCH_WAIT_SECS: u64 = 120;
 const MAX_TOTP_WAIT_ITERATIONS: usize = 64;
+const MAX_REBOX_ITEMS: usize = 128;
+const MAX_REBOX_REQUEST_ID_LEN: usize = 128;
 
 const USAGE: &str = "\
 avault — Avibe Vaults custody core
@@ -114,6 +116,7 @@ USAGE:
     avault pubkey
     avault sign < sign-request.json
     avault totp < totp-request.json
+    avault rebox < rebox-request.json
     avault verify < verify-request.json
     avault agent [--store auto|keychain|tpm|file|file-passphrase] [--unlock] [--socket PATH] [--idle-timeout-secs SECS]
     avault version
@@ -198,6 +201,7 @@ fn run(args: Vec<OsString>) -> anyhow::Result<u8> {
         "pubkey" => pubkey_cmd(&args[1..], &config, &mut stdin),
         "sign" => sign_cmd(&args[1..], &config, &mut stdin),
         "totp" => totp_cmd(&args[1..], &config, &mut stdin),
+        "rebox" => rebox_cmd(&args[1..], &config, &mut stdin),
         // Keyless: `verify` is not given the store selection, so it cannot reach a store.
         "verify" => verify_cmd(&args[1..], &mut stdin),
         "agent" => agent_cmd(&args[1..], &config, &mut stdin),
@@ -1370,6 +1374,314 @@ fn totp_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> any
         "{}",
         serde_json::to_string(&output).context("failed to encode totp output")?
     );
+    Ok(0)
+}
+
+#[derive(Debug)]
+struct ReboxRequest {
+    request_id: String,
+    recipient_public_key: String,
+    items: Vec<ReboxItemRequest>,
+}
+
+impl<'de> Deserialize<'de> for ReboxRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReboxRequest;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a rebox request JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut request_id = None;
+                let mut recipient_public_key = None;
+                let mut items = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "request_id" => {
+                            if request_id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("request_id"));
+                            }
+                            request_id = Some(map.next_value()?);
+                        }
+                        "recipient_public_key" => {
+                            if recipient_public_key.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "recipient_public_key",
+                                ));
+                            }
+                            recipient_public_key = Some(map.next_value()?);
+                        }
+                        "items" => {
+                            if items.is_some() {
+                                return Err(serde::de::Error::duplicate_field("items"));
+                            }
+                            items = Some(map.next_value()?);
+                        }
+                        _ => return Err(serde::de::Error::custom("unknown rebox request field")),
+                    }
+                }
+                Ok(ReboxRequest {
+                    request_id: request_id
+                        .ok_or_else(|| serde::de::Error::missing_field("request_id"))?,
+                    recipient_public_key: recipient_public_key
+                        .ok_or_else(|| serde::de::Error::missing_field("recipient_public_key"))?,
+                    items: items.ok_or_else(|| serde::de::Error::missing_field("items"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReboxSealedInput {
+    ciphertext: String,
+    nonce: String,
+    wrap_meta: String,
+}
+
+impl<'de> Deserialize<'de> for ReboxSealedInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReboxSealedInput;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a rebox envelope JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut ciphertext = None;
+                let mut nonce = None;
+                let mut wrap_meta = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "ciphertext" => {
+                            if ciphertext.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ciphertext"));
+                            }
+                            ciphertext = Some(map.next_value()?);
+                        }
+                        "nonce" => {
+                            if nonce.is_some() {
+                                return Err(serde::de::Error::duplicate_field("nonce"));
+                            }
+                            nonce = Some(map.next_value()?);
+                        }
+                        "wrap_meta" => {
+                            if wrap_meta.is_some() {
+                                return Err(serde::de::Error::duplicate_field("wrap_meta"));
+                            }
+                            wrap_meta = Some(map.next_value()?);
+                        }
+                        _ => return Err(serde::de::Error::custom("unknown rebox envelope field")),
+                    }
+                }
+                Ok(ReboxSealedInput {
+                    ciphertext: ciphertext
+                        .ok_or_else(|| serde::de::Error::missing_field("ciphertext"))?,
+                    nonce: nonce.ok_or_else(|| serde::de::Error::missing_field("nonce"))?,
+                    wrap_meta: wrap_meta
+                        .ok_or_else(|| serde::de::Error::missing_field("wrap_meta"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+impl ReboxSealedInput {
+    fn to_sealed(&self) -> avault_core::Sealed {
+        avault_core::Sealed {
+            ciphertext: self.ciphertext.clone(),
+            nonce: self.nonce.clone(),
+            wrap_meta: self.wrap_meta.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReboxItemRequest {
+    name: String,
+    envelope: ReboxSealedInput,
+}
+
+impl<'de> Deserialize<'de> for ReboxItemRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReboxItemRequest;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a rebox item JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut name = None;
+                let mut envelope = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => {
+                            if name.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        "envelope" => {
+                            if envelope.is_some() {
+                                return Err(serde::de::Error::duplicate_field("envelope"));
+                            }
+                            envelope = Some(map.next_value()?);
+                        }
+                        _ => return Err(serde::de::Error::custom("unknown rebox item field")),
+                    }
+                }
+                Ok(ReboxItemRequest {
+                    name: name.ok_or_else(|| serde::de::Error::missing_field("name"))?,
+                    envelope: envelope
+                        .ok_or_else(|| serde::de::Error::missing_field("envelope"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ReboxOutput {
+    items: Vec<ReboxItemOutput>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReboxItemOutput {
+    name: String,
+    blind_box: BlindBox,
+}
+
+fn validate_rebox_request_id(request_id: &str) -> anyhow::Result<()> {
+    if request_id.is_empty() || request_id.len() > MAX_REBOX_REQUEST_ID_LEN {
+        bail!("rebox request_id must be 1..={MAX_REBOX_REQUEST_ID_LEN} ASCII characters");
+    }
+    if !request_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!("rebox request_id contains invalid characters");
+    }
+    Ok(())
+}
+
+fn validate_rebox_record_name(name: &str) -> anyhow::Result<()> {
+    if name.starts_with("sys.") {
+        bail!("rebox does not accept runtime system credentials");
+    }
+    let (base, field) = match name.split_once('.') {
+        Some((b, f)) => (b, Some(f)),
+        None => (name, None),
+    };
+    let valid_base = !base.is_empty()
+        && base
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_base {
+        bail!("invalid secret name in rebox request");
+    }
+    if let Some(field) = field {
+        let valid_field = !field.is_empty()
+            && field.len() <= 64
+            && field.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && field
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !valid_field {
+            bail!("invalid field name in rebox request");
+        }
+    }
+    Ok(())
+}
+
+fn validate_rebox_request(request: &ReboxRequest) -> anyhow::Result<[u8; avault_core::KEY_BYTES]> {
+    validate_rebox_request_id(&request.request_id)?;
+    let recipient_pubkey = avault_core::parse_blind_box_public_key(&request.recipient_public_key)?;
+    if request.items.is_empty() || request.items.len() > MAX_REBOX_ITEMS {
+        bail!("rebox requires 1..={MAX_REBOX_ITEMS} items");
+    }
+    let mut seen_names = std::collections::HashSet::with_capacity(request.items.len());
+    for item in &request.items {
+        validate_rebox_record_name(&item.name)?;
+        if !seen_names.insert(item.name.as_str()) {
+            bail!("duplicate record name in rebox request: {}", item.name);
+        }
+        avault_core::validate_standard_wrap_meta(&item.envelope.wrap_meta)?;
+    }
+    Ok(recipient_pubkey)
+}
+
+fn rebox_items_with_master(
+    master_key: &[u8; avault_core::KEY_BYTES],
+    request: &ReboxRequest,
+) -> anyhow::Result<ReboxOutput> {
+    let recipient_pubkey = validate_rebox_request(request)?;
+
+    let mut sealed_items = Vec::with_capacity(request.items.len());
+    for item in &request.items {
+        let sealed = item.envelope.to_sealed();
+        let mut plaintext = avault_core::open_strict_name(master_key, &item.name, &sealed)
+            .with_context(|| format!("open failed for {}", item.name))?;
+        let context =
+            BlindBoxContext::standard_reveal(&request.request_id, &item.name, &recipient_pubkey);
+        let box_result = avault_core::seal_blind_box(
+            &request.recipient_public_key,
+            plaintext.as_slice(),
+            &context,
+        );
+        plaintext.zeroize();
+        drop(plaintext);
+        let blind_box =
+            box_result.with_context(|| format!("rebox seal failed for {}", item.name))?;
+        sealed_items.push(ReboxItemOutput {
+            name: item.name.clone(),
+            blind_box,
+        });
+    }
+    Ok(ReboxOutput {
+        items: sealed_items,
+    })
+}
+
+fn rebox_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> anyhow::Result<u8> {
+    if !args.is_empty() {
+        bail!("rebox reads its JSON request from stdin and takes no options");
+    }
+    let unlock = read_store_unlock(config, input)?;
+    let raw = read_json_input(input, "failed to read rebox JSON from stdin")?;
+    let request: ReboxRequest =
+        serde_json::from_slice(raw.as_slice()).map_err(|_| anyhow!("rebox JSON is invalid"))?;
+    validate_rebox_request(&request)?;
+    let master = load_existing_master_from_unlock(&unlock)?;
+    let output = rebox_items_with_master(master.as_bytes(), &request);
+    drop(master);
+    drop(unlock);
+    let output = output?;
+    serde_json::to_writer(io::stdout(), &output).context("failed to write rebox output")?;
+    println!();
     Ok(0)
 }
 
@@ -6088,5 +6400,266 @@ mod tests {
         assert_eq!(plan_totp_target_unix(10, &[(30, 5), (30, 10)]).unwrap(), 10);
         // Mixed periods: period=30 (1s left, min_ttl=5) pushes to t=30, where period=20 has 10s left (satisfies min_ttl=5).
         assert_eq!(plan_totp_target_unix(29, &[(30, 5), (20, 5)]).unwrap(), 30);
+    }
+
+    fn rebox_sealed(sealed: &avault_core::Sealed) -> ReboxSealedInput {
+        ReboxSealedInput {
+            ciphertext: sealed.ciphertext.clone(),
+            nonce: sealed.nonce.clone(),
+            wrap_meta: sealed.wrap_meta.clone(),
+        }
+    }
+
+    #[test]
+    fn rebox_round_trip_single_and_multi_field_never_emits_plaintext() {
+        let master = [0x42u8; avault_core::KEY_BYTES];
+        let env_user = rebox_sealed(
+            &avault_core::seal(&master, "PROXY_LOGIN.username", b"proxy-user-01").unwrap(),
+        );
+        let env_pass = rebox_sealed(
+            &avault_core::seal(&master, "PROXY_LOGIN.password", b"s3cr3t-proxy-pass!").unwrap(),
+        );
+        let viewer = avault_core::generate_blind_box_keypair();
+        let viewer_pk: [u8; avault_core::KEY_BYTES] = viewer.public_key_bytes().try_into().unwrap();
+
+        let req = ReboxRequest {
+            request_id: "vop_test_rebox_1".to_string(),
+            recipient_public_key: viewer.public_key_b64(),
+            items: vec![
+                ReboxItemRequest {
+                    name: "PROXY_LOGIN.username".to_string(),
+                    envelope: env_user,
+                },
+                ReboxItemRequest {
+                    name: "PROXY_LOGIN.password".to_string(),
+                    envelope: env_pass,
+                },
+            ],
+        };
+        let out = rebox_items_with_master(&master, &req).unwrap();
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(!serialized.contains("proxy-user-01"));
+        assert!(!serialized.contains("s3cr3t-proxy-pass!"));
+        assert_eq!(out.items.len(), 2);
+
+        let ctx_user = BlindBoxContext::standard_reveal(
+            "vop_test_rebox_1",
+            "PROXY_LOGIN.username",
+            &viewer_pk,
+        );
+        let ctx_pass = BlindBoxContext::standard_reveal(
+            "vop_test_rebox_1",
+            "PROXY_LOGIN.password",
+            &viewer_pk,
+        );
+        assert_eq!(
+            viewer
+                .open(&out.items[0].blind_box, &ctx_user)
+                .unwrap()
+                .as_slice(),
+            b"proxy-user-01"
+        );
+        assert_eq!(
+            viewer
+                .open(&out.items[1].blind_box, &ctx_pass)
+                .unwrap()
+                .as_slice(),
+            b"s3cr3t-proxy-pass!"
+        );
+    }
+
+    #[test]
+    fn rebox_rejects_system_secret_hd_seed_duplicates_low_order_and_bad_inputs() {
+        use base64::Engine as _;
+
+        let master = [0x43u8; avault_core::KEY_BYTES];
+        let viewer = avault_core::generate_blind_box_keypair();
+        let valid_env = rebox_sealed(&avault_core::seal(&master, "PROXY_PASS", b"val").unwrap());
+
+        // System-secret envelope (JSON with domain:"system") rejected at deserialization.
+        let sys_env = avault_core::system_secret::seal_system_secret(
+            &master,
+            "sys.im.slack.default.token",
+            b"tok",
+        )
+        .unwrap();
+        let sys_json = serde_json::json!({
+            "request_id": "vop_1",
+            "recipient_public_key": viewer.public_key_b64(),
+            "items": [{
+                "name": "sys.im.slack.default.token",
+                "envelope": sys_env,
+            }]
+        });
+        assert!(serde_json::from_value::<ReboxRequest>(sys_json).is_err());
+
+        // Conflicting domain field on a genuine Standard envelope rejected at deserialization.
+        let mut conflicting_env =
+            serde_json::to_value(avault_core::seal(&master, "PROXY_PASS", b"val").unwrap())
+                .unwrap();
+        conflicting_env["domain"] = serde_json::json!("system");
+        let conflicting_json = serde_json::json!({
+            "request_id": "vop_1",
+            "recipient_public_key": viewer.public_key_b64(),
+            "items": [{
+                "name": "PROXY_PASS",
+                "envelope": conflicting_env,
+            }]
+        });
+        assert!(serde_json::from_value::<ReboxRequest>(conflicting_json).is_err());
+
+        // Conflicting wrap_meta (Protected record_meta or unknown key) rejected before opening.
+        let mut protected_meta_env = valid_env.clone();
+        let mut meta_val: serde_json::Value =
+            serde_json::from_str(&protected_meta_env.wrap_meta).unwrap();
+        meta_val["record_meta"] = serde_json::json!({"kind": "keypair"});
+        protected_meta_env.wrap_meta = serde_json::to_string(&meta_val).unwrap();
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: vec![ReboxItemRequest {
+                    name: "PROXY_PASS".to_string(),
+                    envelope: protected_meta_env,
+                }],
+            },
+        )
+        .is_err());
+
+        // Even with domain stripped, sys.* name is rejected before opening.
+        let sys_val = serde_json::to_value(&sys_env).unwrap();
+        let stripped_sys_env = ReboxSealedInput {
+            ciphertext: sys_val["ciphertext"].as_str().unwrap().to_string(),
+            nonce: sys_val["nonce"].as_str().unwrap().to_string(),
+            wrap_meta: sys_val["wrap_meta"].as_str().unwrap().to_string(),
+        };
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: vec![ReboxItemRequest {
+                    name: "sys.im.slack.default.token".to_string(),
+                    envelope: stripped_sys_env.clone(),
+                }],
+            },
+        )
+        .is_err());
+        // Even renamed to a valid user secret name, AAD domain mismatch rejects the system envelope.
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: vec![ReboxItemRequest {
+                    name: "NORMAL_SECRET".to_string(),
+                    envelope: stripped_sys_env,
+                }],
+            },
+        )
+        .is_err());
+
+        // HD seed envelope rejected before opening.
+        let hd_env =
+            rebox_sealed(&avault_core::seal_hd_seed(&master, "WALLET_SEED", &[9u8; 64]).unwrap());
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: vec![ReboxItemRequest {
+                    name: "WALLET_SEED".to_string(),
+                    envelope: hd_env,
+                }],
+            },
+        )
+        .is_err());
+
+        // Duplicate record name rejected.
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: vec![
+                    ReboxItemRequest {
+                        name: "PROXY_PASS".to_string(),
+                        envelope: valid_env.clone(),
+                    },
+                    ReboxItemRequest {
+                        name: "PROXY_PASS".to_string(),
+                        envelope: valid_env.clone(),
+                    },
+                ],
+            },
+        )
+        .is_err());
+
+        // Empty items and >128 items rejected.
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: vec![],
+            },
+        )
+        .is_err());
+        let too_many: Vec<ReboxItemRequest> = (0..129)
+            .map(|i| ReboxItemRequest {
+                name: format!("S_{i}"),
+                envelope: valid_env.clone(),
+            })
+            .collect();
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: too_many,
+            },
+        )
+        .is_err());
+
+        // Low-order X25519 recipient public key rejected.
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: base64::engine::general_purpose::STANDARD.encode([0u8; 32]),
+                items: vec![ReboxItemRequest {
+                    name: "PROXY_PASS".to_string(),
+                    envelope: valid_env.clone(),
+                }],
+            },
+        )
+        .is_err());
+
+        // Invalid request_id and mismatched record name rejected.
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "bad id with spaces".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: vec![ReboxItemRequest {
+                    name: "PROXY_PASS".to_string(),
+                    envelope: valid_env.clone(),
+                }],
+            },
+        )
+        .is_err());
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: vec![ReboxItemRequest {
+                    name: "WRONG_NAME".to_string(),
+                    envelope: valid_env,
+                }],
+            },
+        )
+        .is_err());
     }
 }

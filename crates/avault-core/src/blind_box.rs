@@ -1,4 +1,5 @@
-use crate::{b64, unb64, KEY_BYTES, WRAP_META_VERSION, WRAP_SCHEME};
+use crate::{b64, unb64, KEY_BYTES, NONCE_BYTES, WRAP_META_VERSION, WRAP_SCHEME};
+use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce};
 use anyhow::bail;
 use hkdf::Hkdf;
 use hpke::{
@@ -8,7 +9,7 @@ use hpke::{
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 type HpkeKem = X25519HkdfSha256;
 type HpkePrivateKey = <HpkeKem as Kem>::PrivateKey;
@@ -26,6 +27,15 @@ const CLI_DERIVED_RECEIVER_INFO: &[u8] = b"avault:blind-box:receiver-x25519:v1";
 const BLIND_BOX_PURPOSE_SEAL: &str = "seal";
 const BLIND_BOX_PURPOSE_AGENT_DELIVER: &str = "agent-deliver";
 const BLIND_BOX_PURPOSE_AGENT_SIGN: &str = "agent-sign";
+/// Domain-separated blind-box purpose for Standard-tier owner reveal (`avault rebox`).
+pub const BLIND_BOX_PURPOSE_STANDARD_REVEAL: &str = "standard-reveal";
+
+const HPKE_VERSION_LABEL: &[u8] = b"HPKE-v1";
+/// RFC 9180 §4.1 suite_id for DHKEM(X25519, HKDF-SHA256) (KEM ID 0x0020).
+const HPKE_KEM_SUITE_ID: [u8; 5] = [b'K', b'E', b'M', 0x00, 0x20];
+/// RFC 9180 §5.1 suite_id for KEM=0x0020, KDF=0x0001 (HKDF-SHA256), AEAD=0x0002 (AES-256-GCM).
+const HPKE_SUITE_ID: [u8; 10] = [b'H', b'P', b'K', b'E', 0x00, 0x20, 0x00, 0x01, 0x00, 0x02];
+const HPKE_MODE_BASE: u8 = 0x00;
 
 /// Browser-to-avault blind box.
 ///
@@ -83,6 +93,24 @@ impl BlindBoxContext {
         Self::new(BLIND_BOX_PURPOSE_AGENT_SIGN, name)
             .with_grant_id(grant_id)
             .with_signing(sign_scheme, digest)
+    }
+
+    /// Context for Standard-tier owner reveal (`avault rebox`), binding the single-use
+    /// verification request id, exact record name, and viewer's ephemeral X25519 public key.
+    pub fn standard_reveal(
+        request_id: &str,
+        name: &str,
+        recipient_public_key: &[u8; KEY_BYTES],
+    ) -> Self {
+        let op_hash = Self::operation_hash(&[
+            BLIND_BOX_PURPOSE_STANDARD_REVEAL.as_bytes(),
+            request_id.as_bytes(),
+            name.as_bytes(),
+            recipient_public_key.as_slice(),
+        ]);
+        Self::new(BLIND_BOX_PURPOSE_STANDARD_REVEAL, name)
+            .with_grant_id(request_id)
+            .with_operation_hash(op_hash)
     }
 
     fn new(purpose: &'static str, name: &str) -> Self {
@@ -278,6 +306,160 @@ fn open_blind_box_with_private_key(
     )
     .map_err(|_| anyhow::anyhow!("blind-box open failed"))?;
     Ok(Zeroizing::new(plaintext))
+}
+
+/// Decode and validate a base64-encoded 32-byte X25519 blind-box recipient public key.
+///
+/// Rejects every RFC 7748 low-order point (including non-canonical `>= p` and bit-255-set
+/// encodings) in constant time via a clamped X25519 contributory check.
+pub fn parse_blind_box_public_key(public_key_b64: &str) -> anyhow::Result<[u8; KEY_BYTES]> {
+    let bytes = unb64(public_key_b64, "recipient_public_key")?;
+    let raw: [u8; KEY_BYTES] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("recipient_public_key must be exactly 32 bytes"))?;
+    // Any clamped scalar k = 8*m (2^251 <= m < 2^252) is coprime to both the prime
+    // Curve25519 order L and its quadratic twist order L_twist, so X25519(k, u) == 0
+    // iff u is a low-order point.
+    let probe = x25519_dalek::StaticSecret::from([0x08; KEY_BYTES]);
+    let dh = probe.diffie_hellman(&x25519_dalek::PublicKey::from(raw));
+    if !dh.was_contributory() {
+        bail!("recipient_public_key is a low-order X25519 point");
+    }
+    Ok(raw)
+}
+
+fn hpke_labeled_extract(
+    suite_id: &[u8],
+    salt: &[u8],
+    label: &[u8],
+    ikm: &[u8],
+) -> Zeroizing<[u8; KEY_BYTES]> {
+    let mut labeled_ikm = Zeroizing::new(Vec::with_capacity(
+        HPKE_VERSION_LABEL.len() + suite_id.len() + label.len() + ikm.len(),
+    ));
+    labeled_ikm.extend_from_slice(HPKE_VERSION_LABEL);
+    labeled_ikm.extend_from_slice(suite_id);
+    labeled_ikm.extend_from_slice(label);
+    labeled_ikm.extend_from_slice(ikm);
+    let (mut prk, _) = Hkdf::<Sha256>::extract(Some(salt), &labeled_ikm);
+    let mut out = Zeroizing::new([0u8; KEY_BYTES]);
+    out.copy_from_slice(&prk);
+    prk.zeroize();
+    out
+}
+
+fn hpke_labeled_expand(
+    suite_id: &[u8],
+    prk: &[u8; KEY_BYTES],
+    label: &[u8],
+    info: &[u8],
+    out: &mut [u8],
+) -> anyhow::Result<()> {
+    let len_be = u16::try_from(out.len())
+        .map_err(|_| anyhow::anyhow!("HPKE expand length exceeds u16"))?
+        .to_be_bytes();
+    let hkdf =
+        Hkdf::<Sha256>::from_prk(prk).map_err(|_| anyhow::anyhow!("invalid HPKE PRK length"))?;
+    hkdf.expand_multi_info(&[&len_be, HPKE_VERSION_LABEL, suite_id, label, info], out)
+        .map_err(|_| anyhow::anyhow!("HPKE labeled expand failed"))?;
+    Ok(())
+}
+
+/// RFC 9180 Base-mode single-shot HPKE seal (DHKEM-X25519-HKDF-SHA256 / HKDF-SHA256 / AES-256-GCM).
+///
+/// Delegates to the pinned `x25519-dalek`, `hkdf`, and `aes-gcm` primitives and explicitly
+/// zeroizes the ephemeral X25519 secret, DH shared secret, PRK/key/nonce buffers, and the in-place
+/// plaintext buffer. Dependency-internal scratch inside `hkdf` and `aes-gcm` round-key schedules
+/// follows the workspace crate feature set.
+fn seal_blind_box_with_ephemeral(
+    recipient_public_key_bytes: &[u8; KEY_BYTES],
+    ephemeral_secret: x25519_dalek::StaticSecret,
+    plaintext: &[u8],
+    context: &BlindBoxContext,
+) -> anyhow::Result<BlindBox> {
+    let pk_r = x25519_dalek::PublicKey::from(*recipient_public_key_bytes);
+    let enc = x25519_dalek::PublicKey::from(&ephemeral_secret).to_bytes();
+    let dh = ephemeral_secret.diffie_hellman(&pk_r);
+    drop(ephemeral_secret);
+    if !dh.was_contributory() {
+        bail!("recipient_public_key is a low-order X25519 point");
+    }
+
+    let mut kem_context = [0u8; KEY_BYTES * 2];
+    kem_context[..KEY_BYTES].copy_from_slice(&enc);
+    kem_context[KEY_BYTES..].copy_from_slice(recipient_public_key_bytes);
+
+    let eae_prk = hpke_labeled_extract(&HPKE_KEM_SUITE_ID, &[], b"eae_prk", dh.as_bytes());
+    drop(dh);
+    let mut shared_secret = Zeroizing::new([0u8; KEY_BYTES]);
+    hpke_labeled_expand(
+        &HPKE_KEM_SUITE_ID,
+        &eae_prk,
+        b"shared_secret",
+        &kem_context,
+        &mut *shared_secret,
+    )?;
+    drop(eae_prk);
+
+    let psk_id_hash = hpke_labeled_extract(&HPKE_SUITE_ID, &[], b"psk_id_hash", &[]);
+    let info_hash = hpke_labeled_extract(&HPKE_SUITE_ID, &[], b"info_hash", BLIND_BOX_HPKE_INFO);
+    let mut key_schedule_context = [0u8; 1 + KEY_BYTES * 2];
+    key_schedule_context[0] = HPKE_MODE_BASE;
+    key_schedule_context[1..1 + KEY_BYTES].copy_from_slice(&*psk_id_hash);
+    key_schedule_context[1 + KEY_BYTES..].copy_from_slice(&*info_hash);
+
+    let secret = hpke_labeled_extract(&HPKE_SUITE_ID, &*shared_secret, b"secret", &[]);
+    drop(shared_secret);
+
+    let mut key = Zeroizing::new([0u8; KEY_BYTES]);
+    hpke_labeled_expand(
+        &HPKE_SUITE_ID,
+        &secret,
+        b"key",
+        &key_schedule_context,
+        &mut *key,
+    )?;
+    let mut base_nonce = Zeroizing::new([0u8; NONCE_BYTES]);
+    hpke_labeled_expand(
+        &HPKE_SUITE_ID,
+        &secret,
+        b"base_nonce",
+        &key_schedule_context,
+        &mut *base_nonce,
+    )?;
+    drop(secret);
+
+    let aad = context.aad_bytes();
+    let mut buf = Zeroizing::new(Vec::with_capacity(plaintext.len() + 16));
+    buf.extend_from_slice(plaintext);
+    let cipher = Aes256Gcm::new((&*key).into());
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&*base_nonce), &aad, &mut buf)
+        .map_err(|_| anyhow::anyhow!("blind-box seal failed"))?;
+    drop(key);
+    drop(base_nonce);
+    buf.extend_from_slice(tag.as_slice());
+    let ct = b64(&buf);
+    drop(buf);
+
+    Ok(BlindBox {
+        scheme: BLIND_BOX_SCHEME.to_string(),
+        enc: b64(&enc),
+        ct,
+    })
+}
+
+/// Seal `plaintext` into a one-way HPKE blind box for `recipient_public_key_b64` bound to `context`.
+///
+/// Uses OS CSPRNG (`OsRng`) for ephemeral HPKE encapsulation so every call produces fresh ciphertext.
+pub fn seal_blind_box(
+    recipient_public_key_b64: &str,
+    plaintext: &[u8],
+    context: &BlindBoxContext,
+) -> anyhow::Result<BlindBox> {
+    let raw = parse_blind_box_public_key(recipient_public_key_b64)?;
+    let ephemeral_secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+    seal_blind_box_with_ephemeral(&raw, ephemeral_secret, plaintext, context)
 }
 
 #[cfg(test)]
@@ -571,5 +753,173 @@ mod tests {
         .unwrap();
         blind_box.scheme = "wrong".to_string();
         assert!(keypair.open(&blind_box, &context).is_err());
+    }
+
+    #[test]
+    fn standard_reveal_seal_and_open_round_trip_and_context_binding() {
+        let viewer = generate_blind_box_keypair();
+        let viewer_pk: [u8; KEY_BYTES] = viewer.public_key_bytes().try_into().unwrap();
+        let context = BlindBoxContext::standard_reveal("vop_req_1", "PROXY_PASS", &viewer_pk);
+        let box_a = seal_blind_box(&viewer.public_key_b64(), b"my-proxy-secret", &context).unwrap();
+        let box_b = seal_blind_box(&viewer.public_key_b64(), b"my-proxy-secret", &context).unwrap();
+
+        assert_eq!(box_a.scheme, BLIND_BOX_SCHEME);
+        // Fresh ephemeral KEM per call: ciphertexts must differ even for identical inputs.
+        assert_ne!(box_a.enc, box_b.enc);
+        assert_ne!(box_a.ct, box_b.ct);
+        assert_eq!(
+            viewer.open(&box_a, &context).unwrap().as_slice(),
+            b"my-proxy-secret"
+        );
+        assert_eq!(
+            viewer.open(&box_b, &context).unwrap().as_slice(),
+            b"my-proxy-secret"
+        );
+
+        // Wrong request_id, wrong name, wrong recipient pubkey, or wrong purpose must fail.
+        assert!(viewer
+            .open(
+                &box_a,
+                &BlindBoxContext::standard_reveal("vop_req_other", "PROXY_PASS", &viewer_pk),
+            )
+            .is_err());
+        assert!(viewer
+            .open(
+                &box_a,
+                &BlindBoxContext::standard_reveal("vop_req_1", "OTHER_SECRET", &viewer_pk),
+            )
+            .is_err());
+        let other_pk = [0x99u8; KEY_BYTES];
+        assert!(viewer
+            .open(
+                &box_a,
+                &BlindBoxContext::standard_reveal("vop_req_1", "PROXY_PASS", &other_pk),
+            )
+            .is_err());
+        assert!(viewer
+            .open(&box_a, &BlindBoxContext::seal("PROXY_PASS"))
+            .is_err());
+        let other_viewer = generate_blind_box_keypair();
+        assert!(other_viewer.open(&box_a, &context).is_err());
+    }
+
+    #[test]
+    fn parse_blind_box_public_key_rejects_low_order_and_bad_lengths() {
+        // All 7 canonical low-order X25519 u-coordinates (mod 2^255) plus their bit-255-set
+        // encodings (14 encodings total covering all 12 RFC 7748 / libsodium bad encodings).
+        let low_order_points: [[u8; KEY_BYTES]; 7] = [
+            [0x00; 32],
+            [
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+            ],
+            [
+                0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+                0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+                0x5f, 0x49, 0xb8, 0x00,
+            ],
+            [
+                0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+                0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+                0xd0, 0x9f, 0x11, 0x57,
+            ],
+            [
+                0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            [
+                0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            [
+                0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+        ];
+        for bad_point in low_order_points {
+            assert!(parse_blind_box_public_key(&b64(&bad_point)).is_err());
+            let mut flipped = bad_point;
+            flipped[31] |= 0x80;
+            assert!(parse_blind_box_public_key(&b64(&flipped)).is_err());
+        }
+        // Valid X25519 basepoint (u=9) and an ordinary contributory point must be accepted.
+        let mut basepoint = [0u8; KEY_BYTES];
+        basepoint[0] = 9;
+        assert_eq!(
+            parse_blind_box_public_key(&b64(&basepoint)).unwrap(),
+            basepoint
+        );
+        let contributory_non_low_order: [u8; KEY_BYTES] = [
+            0xcd, 0xeb, 0x12, 0x4a, 0x41, 0x79, 0x87, 0x42, 0x20, 0x7c, 0x0e, 0xb0, 0x10, 0xd7,
+            0x58, 0x5a, 0xdd, 0x54, 0x95, 0x0d, 0x67, 0xf2, 0xa8, 0x4e, 0x49, 0x05, 0x58, 0x1e,
+            0x72, 0x22, 0x00, 0x00,
+        ];
+        assert_eq!(
+            parse_blind_box_public_key(&b64(&contributory_non_low_order)).unwrap(),
+            contributory_non_low_order
+        );
+        assert!(parse_blind_box_public_key(&b64(&[7u8; 31])).is_err());
+        assert!(parse_blind_box_public_key(&b64(&[7u8; 33])).is_err());
+        assert!(parse_blind_box_public_key("not-valid-base64!!!").is_err());
+    }
+
+    #[test]
+    fn standard_reveal_known_answer_vector_matches_published_fixture() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/vectors/rebox_standard_reveal.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["scheme"], BLIND_BOX_SCHEME);
+        assert_eq!(
+            vector["hpke_info_utf8"],
+            std::str::from_utf8(BLIND_BOX_HPKE_INFO).unwrap()
+        );
+        assert_eq!(vector["aad_domain_utf8"], "avault:blind-box:aad:v1");
+        let recipient_sk_bytes: [u8; KEY_BYTES] =
+            hex::decode(vector["recipient_private_key_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let recipient_pk_bytes: [u8; KEY_BYTES] =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(recipient_sk_bytes))
+                .to_bytes();
+        assert_eq!(
+            b64(&recipient_pk_bytes),
+            vector["recipient_public_key"].as_str().unwrap()
+        );
+        let request_id = vector["context"]["request_id"].as_str().unwrap();
+        let name = vector["context"]["name"].as_str().unwrap();
+        let context = BlindBoxContext::standard_reveal(request_id, name, &recipient_pk_bytes);
+        assert_eq!(
+            hex::encode(context.operation_hash.unwrap()),
+            vector["operation_hash_hex"].as_str().unwrap()
+        );
+        assert_eq!(
+            hex::encode(context.aad_bytes()),
+            vector["aad_hex"].as_str().unwrap()
+        );
+        let ephemeral_sk_bytes: [u8; KEY_BYTES] =
+            hex::decode(vector["ephemeral_private_key_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let plaintext = hex::decode(vector["plaintext_hex"].as_str().unwrap()).unwrap();
+        let produced = seal_blind_box_with_ephemeral(
+            &recipient_pk_bytes,
+            x25519_dalek::StaticSecret::from(ephemeral_sk_bytes),
+            &plaintext,
+            &context,
+        )
+        .unwrap();
+        let expected_box: BlindBox = serde_json::from_value(vector["box"].clone()).unwrap();
+        assert_eq!(produced, expected_box);
+        // Independently open with hpke crate's single_shot_open to confirm RFC 9180 interop.
+        let hpke_sk = HpkePrivateKey::from_bytes(&recipient_sk_bytes).unwrap();
+        let opened = open_blind_box_with_private_key(&hpke_sk, &expected_box, &context).unwrap();
+        assert_eq!(opened.as_slice(), plaintext.as_slice());
     }
 }

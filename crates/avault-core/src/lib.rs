@@ -36,8 +36,9 @@ mod totp;
 mod verifying;
 
 pub use blind_box::{
-    derive_blind_box_keypair_from_master, generate_blind_box_keypair, BlindBox, BlindBoxContext,
-    BlindBoxKeypair, BLIND_BOX_AAD_DOMAIN, BLIND_BOX_HPKE_INFO, BLIND_BOX_SCHEME,
+    derive_blind_box_keypair_from_master, generate_blind_box_keypair, parse_blind_box_public_key,
+    seal_blind_box, BlindBox, BlindBoxContext, BlindBoxKeypair, BLIND_BOX_AAD_DOMAIN,
+    BLIND_BOX_HPKE_INFO, BLIND_BOX_PURPOSE_STANDARD_REVEAL, BLIND_BOX_SCHEME,
 };
 pub use ed25519::{
     ed25519_public_key, generate_ed25519_keypair, import_solana_base58, import_solana_cli_json,
@@ -278,6 +279,114 @@ pub fn open_hd_seed(
         bail!("HD seed envelope has invalid length");
     }
     Ok(value)
+}
+
+/// Strictly validate that `wrap_meta` JSON is a v1 Standard machine-key envelope
+/// with no unknown fields, no `record_meta` (Protected marker), and no conflicting scheme.
+pub fn validate_standard_wrap_meta(wrap_meta_json: &str) -> anyhow::Result<()> {
+    parse_strict_standard_wrap_meta(wrap_meta_json)?;
+    Ok(())
+}
+
+struct StrictStandardWrapMeta {
+    v: u8,
+    scheme: String,
+    wrapped_dek: String,
+    dek_nonce: String,
+}
+
+impl<'de> Deserialize<'de> for StrictStandardWrapMeta {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StrictStandardWrapMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a standard wrap_meta JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut v = None;
+                let mut scheme = None;
+                let mut wrapped_dek = None;
+                let mut dek_nonce = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "v" => {
+                            if v.is_some() {
+                                return Err(serde::de::Error::duplicate_field("v"));
+                            }
+                            v = Some(map.next_value()?);
+                        }
+                        "scheme" => {
+                            if scheme.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scheme"));
+                            }
+                            scheme = Some(map.next_value()?);
+                        }
+                        "wrapped_dek" => {
+                            if wrapped_dek.is_some() {
+                                return Err(serde::de::Error::duplicate_field("wrapped_dek"));
+                            }
+                            wrapped_dek = Some(map.next_value()?);
+                        }
+                        "dek_nonce" => {
+                            if dek_nonce.is_some() {
+                                return Err(serde::de::Error::duplicate_field("dek_nonce"));
+                            }
+                            dek_nonce = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(serde::de::Error::custom("unknown wrap_meta field"));
+                        }
+                    }
+                }
+                Ok(StrictStandardWrapMeta {
+                    v: v.ok_or_else(|| serde::de::Error::missing_field("v"))?,
+                    scheme: scheme.ok_or_else(|| serde::de::Error::missing_field("scheme"))?,
+                    wrapped_dek: wrapped_dek
+                        .ok_or_else(|| serde::de::Error::missing_field("wrapped_dek"))?,
+                    dek_nonce: dek_nonce
+                        .ok_or_else(|| serde::de::Error::missing_field("dek_nonce"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+fn parse_strict_standard_wrap_meta(wrap_meta_json: &str) -> anyhow::Result<StrictStandardWrapMeta> {
+    let meta: StrictStandardWrapMeta =
+        serde_json::from_str(wrap_meta_json).map_err(|_| anyhow!("wrap_meta is not valid JSON"))?;
+    if meta.scheme != WRAP_SCHEME {
+        bail!("unsupported wrap scheme");
+    }
+    if meta.v != WRAP_META_VERSION {
+        bail!("unsupported wrap_meta version");
+    }
+    Ok(meta)
+}
+
+/// Open a Standard-tier envelope with strict name-authenticated AAD only.
+///
+/// Unlike [`open`], this refuses P0 empty-AAD fallback envelopes and rejects
+/// `wrap_meta` with unknown fields, `record_meta`, or non-Standard schemes.
+pub fn open_strict_name(
+    master_key: &[u8; KEY_BYTES],
+    name: &str,
+    sealed: &Sealed,
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let meta = parse_strict_standard_wrap_meta(&sealed.wrap_meta)?;
+    let dek = unwrap_dek_with_aad(master_key, &meta.dek_nonce, &meta.wrapped_dek, &[])?;
+    let value_nonce = decode_nonce(&sealed.nonce, "nonce")?;
+    let ciphertext = unb64(&sealed.ciphertext, "ciphertext")?;
+    decrypt_with_key(slice_to_key(&dek)?, &value_nonce, &ciphertext, &aad(name))
+        .map(Zeroizing::new)
+        .context("value decrypt failed")
 }
 
 /// Reverse [`seal`]. Returns plaintext in a zeroizing buffer; the caller must
