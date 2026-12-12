@@ -91,6 +91,12 @@ cargo fmt
 - Open a PR for review; keep `docs/DESIGN.md` in sync when the design changes materially.
 - This repo is consumed by Avibe — coordinate wire-format / interface changes with the
   Avibe-side integration (`avibe/docs/plans/avault-custody-core.md`).
+- **Avibe binary verification table:** Avibe verifies every `avault` binary against
+  `avibe/core/data/avault_verified_binaries.json` before execution (there is no runtime
+  bypass, on purpose). Pin a new `avault` version in Avibe only together with all six
+  published target binary entries (unpacked binary SHA-256 and byte size); to test an
+  unreleased local build against Avibe, add its SHA-256 and byte size to that table in
+  your own Avibe worktree.
 
 ## 8. Security & git hygiene
 
