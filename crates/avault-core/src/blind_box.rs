@@ -2,7 +2,6 @@ use crate::{b64, unb64, KEY_BYTES, NONCE_BYTES, WRAP_META_VERSION, WRAP_SCHEME};
 use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce};
 use anyhow::bail;
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
 use hpke::{
     aead::AesGcm256, kdf::HkdfSha256, kem::X25519HkdfSha256, single_shot_open, Deserializable, Kem,
     OpModeR, Serializable,
@@ -342,19 +341,10 @@ fn hpke_labeled_extract(
     labeled_ikm.extend_from_slice(suite_id);
     labeled_ikm.extend_from_slice(label);
     labeled_ikm.extend_from_slice(ikm);
-    let zero_salt = [0u8; KEY_BYTES];
-    let key = if salt.is_empty() {
-        zero_salt.as_slice()
-    } else {
-        salt
-    };
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC-SHA256 accepts any key length");
-    mac.update(&labeled_ikm);
-    let mut tag = mac.finalize().into_bytes();
+    let (mut prk, _) = Hkdf::<Sha256>::extract(Some(salt), &labeled_ikm);
     let mut out = Zeroizing::new([0u8; KEY_BYTES]);
-    out.copy_from_slice(&tag);
-    tag.zeroize();
+    out.copy_from_slice(&prk);
+    prk.zeroize();
     out
 }
 
@@ -365,45 +355,22 @@ fn hpke_labeled_expand(
     info: &[u8],
     out: &mut [u8],
 ) -> anyhow::Result<()> {
-    if out.len() > 255 * KEY_BYTES {
-        bail!("HPKE expand length exceeds RFC 5869 bound");
-    }
     let len_be = u16::try_from(out.len())
         .map_err(|_| anyhow::anyhow!("HPKE expand length exceeds u16"))?
         .to_be_bytes();
-    let mut prev = Zeroizing::new([0u8; KEY_BYTES]);
-    let mut written = 0usize;
-    let mut counter: u8 = 1;
-    while written < out.len() {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(prk)
-            .map_err(|_| anyhow::anyhow!("invalid HPKE PRK length"))?;
-        if counter > 1 {
-            mac.update(prev.as_slice());
-        }
-        mac.update(&len_be);
-        mac.update(HPKE_VERSION_LABEL);
-        mac.update(suite_id);
-        mac.update(label);
-        mac.update(info);
-        mac.update(&[counter]);
-        let mut block = mac.finalize().into_bytes();
-        prev.copy_from_slice(&block);
-        block.zeroize();
-        let take = (out.len() - written).min(KEY_BYTES);
-        out[written..written + take].copy_from_slice(&prev[..take]);
-        written += take;
-        counter = counter
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("HPKE expand counter overflow"))?;
-    }
+    let hkdf =
+        Hkdf::<Sha256>::from_prk(prk).map_err(|_| anyhow::anyhow!("invalid HPKE PRK length"))?;
+    hkdf.expand_multi_info(&[&len_be, HPKE_VERSION_LABEL, suite_id, label, info], out)
+        .map_err(|_| anyhow::anyhow!("HPKE labeled expand failed"))?;
     Ok(())
 }
 
 /// RFC 9180 Base-mode single-shot HPKE seal (DHKEM-X25519-HKDF-SHA256 / HKDF-SHA256 / AES-256-GCM).
 ///
-/// Explicitly zeroizes the ephemeral X25519 secret, DH shared secret, HKDF-Extract/Expand
-/// intermediates, AEAD key/nonce buffers, and the in-place plaintext buffer. Note: internal
-/// AES round-key schedules inside `aes-gcm` follow the workspace `aes` crate feature set.
+/// Delegates to the pinned `x25519-dalek`, `hkdf`, and `aes-gcm` primitives and explicitly
+/// zeroizes the ephemeral X25519 secret, DH shared secret, PRK/key/nonce buffers, and the in-place
+/// plaintext buffer. Dependency-internal scratch inside `hkdf` and `aes-gcm` round-key schedules
+/// follows the workspace crate feature set.
 fn seal_blind_box_with_ephemeral(
     recipient_public_key_bytes: &[u8; KEY_BYTES],
     ephemeral_secret: x25519_dalek::StaticSecret,
