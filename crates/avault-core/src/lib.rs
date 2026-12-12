@@ -288,13 +288,75 @@ pub fn validate_standard_wrap_meta(wrap_meta_json: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct StrictStandardWrapMeta {
     v: u8,
     scheme: String,
     wrapped_dek: String,
     dek_nonce: String,
+}
+
+impl<'de> Deserialize<'de> for StrictStandardWrapMeta {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StrictStandardWrapMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a standard wrap_meta JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut v = None;
+                let mut scheme = None;
+                let mut wrapped_dek = None;
+                let mut dek_nonce = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "v" => {
+                            if v.is_some() {
+                                return Err(serde::de::Error::duplicate_field("v"));
+                            }
+                            v = Some(map.next_value()?);
+                        }
+                        "scheme" => {
+                            if scheme.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scheme"));
+                            }
+                            scheme = Some(map.next_value()?);
+                        }
+                        "wrapped_dek" => {
+                            if wrapped_dek.is_some() {
+                                return Err(serde::de::Error::duplicate_field("wrapped_dek"));
+                            }
+                            wrapped_dek = Some(map.next_value()?);
+                        }
+                        "dek_nonce" => {
+                            if dek_nonce.is_some() {
+                                return Err(serde::de::Error::duplicate_field("dek_nonce"));
+                            }
+                            dek_nonce = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(serde::de::Error::custom("unknown wrap_meta field"));
+                        }
+                    }
+                }
+                Ok(StrictStandardWrapMeta {
+                    v: v.ok_or_else(|| serde::de::Error::missing_field("v"))?,
+                    scheme: scheme.ok_or_else(|| serde::de::Error::missing_field("scheme"))?,
+                    wrapped_dek: wrapped_dek
+                        .ok_or_else(|| serde::de::Error::missing_field("wrapped_dek"))?,
+                    dek_nonce: dek_nonce
+                        .ok_or_else(|| serde::de::Error::missing_field("dek_nonce"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 fn parse_strict_standard_wrap_meta(wrap_meta_json: &str) -> anyhow::Result<StrictStandardWrapMeta> {

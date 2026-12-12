@@ -1191,9 +1191,10 @@ Response:
 One-shot `avault rebox` lets an authenticated human viewer inspect or copy a Standard-tier
 static secret in their own browser without ever returning plaintext to Avibe (Python).
 `avault` validates the JSON request (aggregate stdin limit **2 MiB**, `1..=128` items, no
-duplicate names, no unknown envelope or `wrap_meta` fields, no CLI options, never creates a
-master key on read), unwraps each Standard-tier envelope with **strict name-bound AAD**
-(`avault:v1:<name>` only; no P0 empty-AAD fallback), immediately HPKE-seals the plaintext
+duplicate names, object-only JSON with no unknown envelope or `wrap_meta` fields, no CLI
+options, never creates a master key on read), unwraps each Standard-tier envelope with
+**strict name-bound AAD** (`UTF-8(name) || UTF-8("machine-aesgcm-v1") || 0x01`, matching
+§7; no P0 empty-AAD fallback), immediately HPKE-seals the plaintext
 to the viewer's ephemeral X25519 public key (`hpke-x25519-hkdfsha256-aes256gcm-v1`),
 zeroizes intermediates, and writes only the HPKE ciphertext boxes to stdout atomically once
 every item succeeds (on any failure, stdout is empty and exit status is non-zero).

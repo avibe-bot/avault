@@ -197,7 +197,7 @@ fn rebox_cli_round_trip_and_never_creates_master_key_or_emits_plaintext() {
     assert!(bad_outer_out.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&bad_outer_out.stderr).contains(sentinel));
 
-    let mut bad_meta_env = env_pass;
+    let mut bad_meta_env = env_pass.clone();
     bad_meta_env["wrap_meta"] = json!(format!("\"{sentinel}\""));
     let bad_meta_req = serde_json::to_vec(&json!({
         "request_id": "vop_cli_sentinel_meta",
@@ -209,4 +209,65 @@ fn rebox_cli_round_trip_and_never_creates_master_key_or_emits_plaintext() {
     assert_eq!(bad_meta_out.status.code(), Some(70));
     assert!(bad_meta_out.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&bad_meta_out.stderr).contains(sentinel));
+
+    // Positional JSON array forms must be rejected at every rebox wire boundary
+    // (request, item, envelope, and wrap_meta).
+    let meta_obj: Value = serde_json::from_str(env_pass["wrap_meta"].as_str().unwrap()).unwrap();
+    let array_wrap_meta = serde_json::to_string(&json!([
+        meta_obj["v"],
+        meta_obj["scheme"],
+        meta_obj["wrapped_dek"],
+        meta_obj["dek_nonce"],
+    ]))
+    .unwrap();
+    let mut env_with_array_meta = env_pass.clone();
+    env_with_array_meta["wrap_meta"] = json!(array_wrap_meta);
+    let array_cases = [
+        // Positional outer request array
+        serde_json::to_vec(&json!([
+            "vop_array_outer",
+            viewer.public_key_b64(),
+            [[
+                "PHONE_PROXY.password",
+                [
+                    env_pass["ciphertext"],
+                    env_pass["nonce"],
+                    env_pass["wrap_meta"]
+                ]
+            ]]
+        ]))
+        .unwrap(),
+        // Positional item array
+        serde_json::to_vec(&json!({
+            "request_id": "vop_array_item",
+            "recipient_public_key": viewer.public_key_b64(),
+            "items": [["PHONE_PROXY.password", env_pass]],
+        }))
+        .unwrap(),
+        // Positional envelope array
+        serde_json::to_vec(&json!({
+            "request_id": "vop_array_env",
+            "recipient_public_key": viewer.public_key_b64(),
+            "items": [{
+                "name": "PHONE_PROXY.password",
+                "envelope": [env_pass["ciphertext"], env_pass["nonce"], env_pass["wrap_meta"]],
+            }],
+        }))
+        .unwrap(),
+        // Positional wrap_meta array
+        serde_json::to_vec(&json!({
+            "request_id": "vop_array_meta",
+            "recipient_public_key": viewer.public_key_b64(),
+            "items": [{
+                "name": "PHONE_PROXY.password",
+                "envelope": env_with_array_meta,
+            }],
+        }))
+        .unwrap(),
+    ];
+    for case in array_cases {
+        let out = run(&home, &["rebox"], &case);
+        assert_eq!(out.status.code(), Some(70));
+        assert!(out.stdout.is_empty());
+    }
 }

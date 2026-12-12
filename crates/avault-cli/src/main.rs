@@ -1377,20 +1377,128 @@ fn totp_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> any
     Ok(0)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct ReboxRequest {
     request_id: String,
     recipient_public_key: String,
     items: Vec<ReboxItemRequest>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl<'de> Deserialize<'de> for ReboxRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReboxRequest;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a rebox request JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut request_id = None;
+                let mut recipient_public_key = None;
+                let mut items = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "request_id" => {
+                            if request_id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("request_id"));
+                            }
+                            request_id = Some(map.next_value()?);
+                        }
+                        "recipient_public_key" => {
+                            if recipient_public_key.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "recipient_public_key",
+                                ));
+                            }
+                            recipient_public_key = Some(map.next_value()?);
+                        }
+                        "items" => {
+                            if items.is_some() {
+                                return Err(serde::de::Error::duplicate_field("items"));
+                            }
+                            items = Some(map.next_value()?);
+                        }
+                        _ => return Err(serde::de::Error::custom("unknown rebox request field")),
+                    }
+                }
+                Ok(ReboxRequest {
+                    request_id: request_id
+                        .ok_or_else(|| serde::de::Error::missing_field("request_id"))?,
+                    recipient_public_key: recipient_public_key
+                        .ok_or_else(|| serde::de::Error::missing_field("recipient_public_key"))?,
+                    items: items.ok_or_else(|| serde::de::Error::missing_field("items"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ReboxSealedInput {
     ciphertext: String,
     nonce: String,
     wrap_meta: String,
+}
+
+impl<'de> Deserialize<'de> for ReboxSealedInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReboxSealedInput;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a rebox envelope JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut ciphertext = None;
+                let mut nonce = None;
+                let mut wrap_meta = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "ciphertext" => {
+                            if ciphertext.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ciphertext"));
+                            }
+                            ciphertext = Some(map.next_value()?);
+                        }
+                        "nonce" => {
+                            if nonce.is_some() {
+                                return Err(serde::de::Error::duplicate_field("nonce"));
+                            }
+                            nonce = Some(map.next_value()?);
+                        }
+                        "wrap_meta" => {
+                            if wrap_meta.is_some() {
+                                return Err(serde::de::Error::duplicate_field("wrap_meta"));
+                            }
+                            wrap_meta = Some(map.next_value()?);
+                        }
+                        _ => return Err(serde::de::Error::custom("unknown rebox envelope field")),
+                    }
+                }
+                Ok(ReboxSealedInput {
+                    ciphertext: ciphertext
+                        .ok_or_else(|| serde::de::Error::missing_field("ciphertext"))?,
+                    nonce: nonce.ok_or_else(|| serde::de::Error::missing_field("nonce"))?,
+                    wrap_meta: wrap_meta
+                        .ok_or_else(|| serde::de::Error::missing_field("wrap_meta"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 impl ReboxSealedInput {
@@ -1403,11 +1511,55 @@ impl ReboxSealedInput {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct ReboxItemRequest {
     name: String,
     envelope: ReboxSealedInput,
+}
+
+impl<'de> Deserialize<'de> for ReboxItemRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReboxItemRequest;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a rebox item JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut name = None;
+                let mut envelope = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => {
+                            if name.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        "envelope" => {
+                            if envelope.is_some() {
+                                return Err(serde::de::Error::duplicate_field("envelope"));
+                            }
+                            envelope = Some(map.next_value()?);
+                        }
+                        _ => return Err(serde::de::Error::custom("unknown rebox item field")),
+                    }
+                }
+                Ok(ReboxItemRequest {
+                    name: name.ok_or_else(|| serde::de::Error::missing_field("name"))?,
+                    envelope: envelope
+                        .ok_or_else(|| serde::de::Error::missing_field("envelope"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 #[derive(Debug, Serialize)]
