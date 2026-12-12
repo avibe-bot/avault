@@ -36,8 +36,9 @@ mod totp;
 mod verifying;
 
 pub use blind_box::{
-    derive_blind_box_keypair_from_master, generate_blind_box_keypair, BlindBox, BlindBoxContext,
-    BlindBoxKeypair, BLIND_BOX_AAD_DOMAIN, BLIND_BOX_HPKE_INFO, BLIND_BOX_SCHEME,
+    derive_blind_box_keypair_from_master, generate_blind_box_keypair, parse_blind_box_public_key,
+    seal_blind_box, BlindBox, BlindBoxContext, BlindBoxKeypair, BLIND_BOX_AAD_DOMAIN,
+    BLIND_BOX_HPKE_INFO, BLIND_BOX_PURPOSE_STANDARD_REVEAL, BLIND_BOX_SCHEME,
 };
 pub use ed25519::{
     ed25519_public_key, generate_ed25519_keypair, import_solana_base58, import_solana_cli_json,

@@ -1185,6 +1185,39 @@ Response:
 }
 ```
 
+### Standard-tier viewer re-boxing (`avault rebox`)
+
+One-shot `avault rebox` lets an authenticated human viewer inspect or copy a Standard-tier
+static secret in their own browser without ever returning plaintext to Avibe (Python).
+`avault` unwraps each Standard-tier User Vault envelope (`machine-aesgcm-v1`, never
+`sys.*` runtime credentials or HD-seed envelopes), immediately HPKE-seals the plaintext
+to the viewer's ephemeral X25519 public key (`hpke-x25519-hkdfsha256-aes256gcm-v1`) under
+the domain-separated `standard-reveal` blind-box AAD binding `request_id`, exact record
+`name`, and `operation_hash = SHA-256(field("standard-reveal") || field(request_id) ||
+field(name) || field(recipient_public_key_bytes))`, zeroizes memory, and writes only the
+HPKE ciphertext boxes to stdout (`1..=128` items, no duplicate names, never creates a
+master key on read).
+
+```json
+{
+  "request_id": "vop_01...",
+  "recipient_public_key": "<32-byte X25519 pubkey, base64>",
+  "items": [
+    { "name": "PROXY_LOGIN.password", "envelope": { "ciphertext": "...", "nonce": "...", "wrap_meta": "..." } }
+  ]
+}
+```
+
+Response:
+
+```json
+{
+  "items": [
+    { "name": "PROXY_LOGIN.password", "blind_box": { "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "...", "ct": "..." } }
+  ]
+}
+```
+
 ### System credential transport
 
 With the normal `--store` options, `system seal --key KEY` reads 1 byte–1 MiB of raw stdin
