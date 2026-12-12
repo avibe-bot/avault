@@ -420,6 +420,93 @@ fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Signals that the resident agent may forward to an isolated `deliver run` child process group.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessGroupSignal {
+    Interrupt,
+    Terminate,
+    Kill,
+}
+
+/// Deliver a signal to every process in Unix process group `pgid` (`kill(-pgid, sig)`).
+///
+/// Rejects `pgid <= 1` so `kill(0, ...)` (the agent's own process group) and `kill(-1, ...)`
+/// (all user processes) can never be invoked. Callers must only invoke this while the group
+/// leader child has not yet been reaped so the OS cannot have recycled `pgid`.
+#[cfg(unix)]
+pub fn signal_process_group(pgid: u32, signal: ProcessGroupSignal) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(pgid)
+        .ok()
+        .filter(|&pid| pid > 1)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "process group id must be > 1",
+            )
+        })?;
+    let sig = match signal {
+        ProcessGroupSignal::Interrupt => libc::SIGINT,
+        ProcessGroupSignal::Terminate => libc::SIGTERM,
+        ProcessGroupSignal::Kill => libc::SIGKILL,
+    };
+    // Safety invariant: `pid > 1` is checked above, so `-pid < -1` targets only the specific
+    // process group owned by the still-unreaped child leader, never 0 or -1.
+    let rc = unsafe { libc::kill(-pid, sig) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(err)
+}
+
+/// Non-destructively report whether the peer of a Unix stream socket has closed or reset its side.
+#[cfg(unix)]
+pub fn unix_stream_peer_disconnected(stream: &impl AsFd) -> bool {
+    let fd = stream.as_fd().as_raw_fd();
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Safety invariant: `pfd` points to one valid `pollfd` struct for the open borrowed `fd`
+    // with timeout 0 (non-blocking).
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return true;
+    }
+    if (pfd.revents & libc::POLLIN) != 0 {
+        let mut byte = 0u8;
+        // Safety invariant: `byte` is a valid 1-byte buffer; `MSG_PEEK | MSG_DONTWAIT` inspects
+        // without consuming buffered bytes or blocking the worker thread.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                (&mut byte as *mut u8).cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return true;
+        }
+        if n < 0 {
+            let kind = std::io::Error::last_os_error().kind();
+            return !matches!(
+                kind,
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            );
+        }
+    }
+    false
+}
+
 /// Return the default P1 master-key path: `$AVAULT_HOME/machine.key` or
 /// `$HOME/.avibe/state/vault/machine.key`.
 pub fn default_master_key_path() -> anyhow::Result<PathBuf> {
@@ -4074,5 +4161,34 @@ mod tests {
         assert!(base <= start);
         assert!(base + span >= start + len);
         assert!(span >= len);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_process_group_rejects_zero_and_init_pgids() {
+        for bad in [0u32, 1u32] {
+            let err = signal_process_group(bad, ProcessGroupSignal::Interrupt).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_stream_peer_disconnected_detects_close_without_consuming_bytes() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        assert!(!unix_stream_peer_disconnected(&server));
+
+        client.write_all(b"x").unwrap();
+        assert!(!unix_stream_peer_disconnected(&server));
+
+        let mut buf = [0u8; 1];
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"x");
+
+        drop(client);
+        assert!(unix_stream_peer_disconnected(&server));
     }
 }

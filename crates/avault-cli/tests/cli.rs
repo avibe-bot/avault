@@ -1799,6 +1799,175 @@ fn agent_deliver_run_clears_inherited_env_and_delivers_secret() {
 }
 
 #[test]
+fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    fn pid_is_alive(pid: u32) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn wait_for_file(path: &std::path::Path, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(path) {
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {}", path.display());
+    }
+
+    fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !pid_is_alive(pid) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("pid {pid} was still alive after {:?}", timeout);
+    }
+
+    fn send_frame_only(stream: &mut UnixStream, body: serde_json::Value) {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let len = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+        stream.write_all(&len).unwrap();
+        stream.write_all(&bytes).unwrap();
+        stream.flush().unwrap();
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("run").join("avault.sock");
+    let mut agent = spawn_agent_command(&socket, 60)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut control = connect_agent(&socket);
+    let pubkey = agent_request(&mut control, json!({"type": "pubkey"}));
+    let public_key = pubkey["result"]["public_key"].as_str().unwrap();
+    let dek = [0x6bu8; 32];
+    let approval_nonce = b"agent-run-cancel-01";
+    let approval_expires_at = future_expiry();
+    let grant = agent_request(
+        &mut control,
+        json!({
+            "type": "grant",
+            "grant_id": "run-cancel",
+            "ttl_secs": 60,
+            "deks": [
+                {
+                    "name": "API_TOKEN",
+                    "dek_blindbox": fixed_blind_box(
+                        public_key,
+                        &dek,
+                        &aad_agent_deliver("run-cancel", "API_TOKEN", approval_nonce, approval_expires_at, 60)
+                    ),
+                    "approval": approval_json(approval_nonce, approval_expires_at)
+                }
+            ]
+        }),
+    );
+    assert_eq!(grant["ok"], true);
+    let envelope = envelope_encrypted_with_dek("API_TOKEN", &dek, b"cancel-secret");
+
+    // 1. Child that handles SIGINT receives SIGINT promptly when caller disconnects.
+    let int_ready = tmp.path().join("int-ready.txt");
+    let int_trap = tmp.path().join("int-trap.txt");
+    let mut run1 = connect_agent(&socket);
+    send_frame_only(
+        &mut run1,
+        json!({
+            "type": "deliver.run",
+            "grant_id": "run-cancel",
+            "command": [
+                "/bin/sh",
+                "-c",
+                format!(
+                    "trap 'echo got_int > \"{}\"; exit 130' INT; echo $$ > \"{}\"; while true; do sleep 1; done",
+                    int_trap.display(),
+                    int_ready.display()
+                )
+            ],
+            "secrets": [
+                {"name": "API_TOKEN", "tier": "protected", "env": "API_TOKEN", "envelope": envelope}
+            ]
+        }),
+    );
+    let child1_pid: u32 = wait_for_file(&int_ready, Duration::from_secs(5))
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid_is_alive(child1_pid));
+    drop(run1);
+    assert_eq!(
+        wait_for_file(&int_trap, Duration::from_secs(3)).trim(),
+        "got_int"
+    );
+    wait_for_pid_exit(child1_pid, Duration::from_secs(3));
+
+    // 2. Child (and grandchild in its process group) that ignores SIGINT and SIGTERM is killed
+    //    via SIGKILL after the grace window, and the agent stays healthy for subsequent requests.
+    let stubborn_ready = tmp.path().join("stubborn-ready.txt");
+    let mut run2 = connect_agent(&socket);
+    send_frame_only(
+        &mut run2,
+        json!({
+            "type": "deliver.run",
+            "grant_id": "run-cancel",
+            "command": [
+                "/bin/sh",
+                "-c",
+                format!(
+                    "trap '' INT TERM; sleep 60 & sub=$!; printf '%s %s\\n' $$ \"$sub\" > \"{}\"; wait",
+                    stubborn_ready.display()
+                )
+            ],
+            "secrets": [
+                {"name": "API_TOKEN", "tier": "protected", "env": "API_TOKEN", "envelope": envelope}
+            ]
+        }),
+    );
+    let pids_text = wait_for_file(&stubborn_ready, Duration::from_secs(5));
+    let mut parts = pids_text.split_whitespace();
+    let child2_pid: u32 = parts.next().unwrap().parse().unwrap();
+    let grandchild_pid: u32 = parts.next().unwrap().parse().unwrap();
+    assert!(pid_is_alive(child2_pid));
+    assert!(pid_is_alive(grandchild_pid));
+    drop(run2);
+    wait_for_pid_exit(child2_pid, Duration::from_secs(6));
+    wait_for_pid_exit(grandchild_pid, Duration::from_secs(6));
+
+    // 3. Uninterrupted run still succeeds identically afterwards.
+    let ok_run = agent_request(
+        &mut control,
+        json!({
+            "type": "deliver.run",
+            "grant_id": "run-cancel",
+            "command": ["/bin/sh", "-c", r#"test "$API_TOKEN" = "cancel-secret""#],
+            "secrets": [
+                {"name": "API_TOKEN", "tier": "protected", "env": "API_TOKEN", "envelope": envelope}
+            ]
+        }),
+    );
+    assert_eq!(ok_run["ok"], true);
+    assert_eq!(ok_run["result"]["exit_code"], 0);
+
+    let _ = agent.kill();
+    let _ = agent.wait();
+}
+
+#[test]
 fn agent_deliver_run_mixes_standard_and_protected_in_one_child() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("run").join("avault.sock");

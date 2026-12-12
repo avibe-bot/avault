@@ -1741,13 +1741,91 @@ fn spawn_child_with_opened_env(
 }
 
 #[cfg(unix)]
+const AGENT_RUN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg(unix)]
+const AGENT_RUN_SIGINT_GRACE: Duration = Duration::from_secs(1);
+#[cfg(unix)]
+const AGENT_RUN_SIGTERM_GRACE: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+fn wait_for_child_exit_until(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> anyhow::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed to wait for child command")?
+        {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(AGENT_RUN_POLL_INTERVAL);
+    }
+}
+
+/// Wait for an isolated `avault __agent-run-helper` child process group, cancelling it if the
+/// client socket disconnects. Signals target `-child_pgid` only while `child` is still unreaped
+/// so the OS cannot recycle the group leader's PID.
+#[cfg(unix)]
+fn wait_agent_child_with_cancel(
+    child: &mut std::process::Child,
+    cancel_requested: impl Fn() -> bool,
+    sigint_grace: Duration,
+    sigterm_grace: Duration,
+) -> anyhow::Result<(ExitStatus, bool)> {
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed to wait for child command")?
+        {
+            return Ok((status, false));
+        }
+        if cancel_requested() {
+            let pgid = child.id();
+            let _ = avault_store::signal_process_group(
+                pgid,
+                avault_store::ProcessGroupSignal::Interrupt,
+            );
+            if let Some(status) = wait_for_child_exit_until(child, Instant::now() + sigint_grace)? {
+                return Ok((status, true));
+            }
+            let _ = avault_store::signal_process_group(
+                pgid,
+                avault_store::ProcessGroupSignal::Terminate,
+            );
+            if let Some(status) = wait_for_child_exit_until(child, Instant::now() + sigterm_grace)?
+            {
+                return Ok((status, true));
+            }
+            let _ =
+                avault_store::signal_process_group(pgid, avault_store::ProcessGroupSignal::Kill);
+            let _ = child.kill();
+            let status = child
+                .wait()
+                .context("failed to reap cancelled child command")?;
+            return Ok((status, true));
+        }
+        std::thread::sleep(AGENT_RUN_POLL_INTERVAL);
+    }
+}
+
+#[cfg(unix)]
 fn run_agent_child_with_opened_env(
     command: &[OsString],
     opened: Vec<OpenedSecret>,
     envelope_stdin: bool,
+    peer_stream: Option<&UnixStream>,
 ) -> anyhow::Result<u8> {
     let mut child = spawn_agent_run_helper(command, opened, envelope_stdin)?;
-    let status = child.wait().context("failed to wait for child command")?;
+    let (status, _cancelled) = wait_agent_child_with_cancel(
+        &mut child,
+        || peer_stream.is_some_and(avault_store::unix_stream_peer_disconnected),
+        AGENT_RUN_SIGINT_GRACE,
+        AGENT_RUN_SIGTERM_GRACE,
+    )?;
     Ok(status_to_exit_code(status))
 }
 
@@ -1806,7 +1884,8 @@ fn spawn_agent_run_helper(
         .args(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::inherit())
+        .process_group(0);
     let mut child = helper.spawn().context("failed to spawn agent run helper")?;
     let write_result = match child.stdin.as_mut() {
         Some(stdin) => write_agent_run_helper_frame(stdin, &opened),
@@ -1816,6 +1895,8 @@ fn spawn_agent_run_helper(
     drop(opened);
     drop(child.stdin.take());
     if let Err(err) = write_result {
+        let _ =
+            avault_store::signal_process_group(child.id(), avault_store::ProcessGroupSignal::Kill);
         let _ = child.kill();
         let _ = child.wait();
         return Err(err).context("failed to send secrets to agent run helper");
@@ -4361,9 +4442,14 @@ fn run_agent_connection(mut stream: UnixStream, agent: &AgentShared) -> anyhow::
                 return Err(err);
             }
         };
-        let response = handle_agent_frame(frame.as_slice(), agent);
+        let response = handle_agent_frame(frame.as_slice(), agent, Some(&stream));
         drop(frame);
-        write_agent_frame(&mut stream, &response)?;
+        if let Err(err) = write_agent_frame(&mut stream, &response) {
+            if avault_store::unix_stream_peer_disconnected(&stream) {
+                return Ok(());
+            }
+            return Err(err);
+        }
         if agent.is_shutting_down() {
             return Ok(());
         }
@@ -4563,7 +4649,11 @@ fn validate_agent_home_ancestors(parent: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn handle_agent_frame(frame: &[u8], agent: &AgentShared) -> Zeroizing<Vec<u8>> {
+fn handle_agent_frame(
+    frame: &[u8],
+    agent: &AgentShared,
+    peer_stream: Option<&UnixStream>,
+) -> Zeroizing<Vec<u8>> {
     if agent.is_shutting_down() {
         return Zeroizing::new(
             serde_json::to_vec(&agent_error_response(&anyhow!("agent is shutting down")))
@@ -4573,7 +4663,7 @@ fn handle_agent_frame(frame: &[u8], agent: &AgentShared) -> Zeroizing<Vec<u8>> {
     let response = system::agent::dispatch(frame, agent).and_then(|system| match system {
         Some(bytes) => Ok(bytes),
         None => Ok(Zeroizing::new(serde_json::to_vec(
-            &handle_agent_frame_inner(frame, agent)?,
+            &handle_agent_frame_inner(frame, agent, peer_stream)?,
         )?)),
     });
     response.unwrap_or_else(|err| {
@@ -4588,6 +4678,7 @@ fn handle_agent_frame(frame: &[u8], agent: &AgentShared) -> Zeroizing<Vec<u8>> {
 fn handle_agent_frame_inner(
     frame: &[u8],
     agent: &AgentShared,
+    peer_stream: Option<&UnixStream>,
 ) -> anyhow::Result<serde_json::Value> {
     let request: AgentRequest =
         serde_json::from_slice(frame).map_err(|_| anyhow!("agent frame JSON is invalid"))?;
@@ -4730,7 +4821,7 @@ fn handle_agent_frame_inner(
                 })?;
             let opened = materialize_opened_entries(entries)?;
             let command: Vec<OsString> = command.into_iter().map(OsString::from).collect();
-            let exit_code = run_agent_child_with_opened_env(&command, opened, true)?;
+            let exit_code = run_agent_child_with_opened_env(&command, opened, true, peer_stream)?;
             agent_ok(AgentRunOutput { exit_code })
         }
         AgentRequest::DeliverFetch(request) => {
@@ -5502,6 +5593,7 @@ mod tests {
             serde_json::from_slice(&handle_agent_frame(
                 &serde_json::to_vec(&request).unwrap(),
                 agent,
+                None,
             ))
             .unwrap()
         }
@@ -6352,7 +6444,7 @@ mod tests {
         assert!(err.to_string().contains("agent is shutting down"));
 
         // Any new frame dispatched on an existing connection must also be rejected.
-        let raw_resp = handle_agent_frame(br#"{"type":"pubkey"}"#, &agent);
+        let raw_resp = handle_agent_frame(br#"{"type":"pubkey"}"#, &agent, None);
         let parsed: serde_json::Value = serde_json::from_slice(raw_resp.as_slice()).unwrap();
         assert_eq!(parsed["ok"], false);
         assert!(parsed["error"]
