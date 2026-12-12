@@ -463,9 +463,13 @@ pub fn signal_process_group(pgid: u32, signal: ProcessGroupSignal) -> std::io::R
     Err(err)
 }
 
-/// Non-destructively report whether the peer of a Unix stream socket can no longer receive a
-/// response (full close, crash, or read-half shutdown). A caller that only closed its write half
-/// (`shutdown(Write)`) while still waiting to read a reply is NOT reported as disconnected.
+/// Non-destructively report whether the peer of a Unix stream socket has closed its descriptor
+/// (full `close()`, process exit, or crash).
+///
+/// Full-close contract: callers must close the socket descriptor to cancel an in-flight
+/// `deliver.run`; a caller that only closes its write half (`shutdown(Write)`) while keeping the
+/// socket open to read its reply is NOT reported as disconnected. `shutdown(Read)` alone without
+/// closing the descriptor is intentionally outside this contract on Unix stream sockets.
 #[cfg(target_os = "macos")]
 pub fn unix_stream_peer_disconnected(stream: &impl AsFd) -> bool {
     let fd = stream.as_fd().as_raw_fd();
@@ -514,10 +518,14 @@ pub fn unix_stream_peer_disconnected(stream: &impl AsFd) -> bool {
     (out.flags & (libc::EV_EOF | libc::EV_ERROR)) != 0
 }
 
-/// Non-destructively report whether the peer of a Unix stream socket can no longer receive a
-/// response (full close, crash, or read-half shutdown). On Linux `AF_UNIX`, a client-side
-/// `shutdown(Write)` sets only `POLLIN`/`POLLRDHUP`, whereas full close or `shutdown(Read)` sets
-/// `POLLHUP`/`POLLERR`.
+/// Non-destructively report whether the peer of a Unix stream socket has closed its descriptor
+/// (full `close()`, process exit, or crash).
+///
+/// Full-close contract: callers must close the socket descriptor to cancel an in-flight
+/// `deliver.run`; on Linux `AF_UNIX`, a client-side `shutdown(Write)` sets only
+/// `POLLIN`/`POLLRDHUP` (so half-closed callers still reading a reply are preserved), whereas
+/// full close sets `POLLHUP`. `shutdown(Read)` alone without closing the descriptor is
+/// intentionally outside this contract.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn unix_stream_peer_disconnected(stream: &impl AsFd) -> bool {
     let fd = stream.as_fd().as_raw_fd();

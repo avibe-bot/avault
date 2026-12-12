@@ -6520,13 +6520,28 @@ mod tests {
         agent.begin_shutdown();
         assert!(agent.begin_run_child().is_none());
 
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                std::thread::sleep(Duration::from_millis(60));
-                drop(guard);
-            });
-            drain_agent_workers(&admission, &agent, Duration::from_millis(10));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let agent_for_drain = Arc::clone(&agent);
+        let admission_for_drain = Arc::clone(&admission);
+        let drain_thread = std::thread::spawn(move || {
+            drain_agent_workers(
+                &admission_for_drain,
+                &agent_for_drain,
+                Duration::from_millis(10),
+            );
+            let _ = done_tx.send(());
         });
+        // Even past the 10ms general drain timeout, drain must remain blocked while `guard` lives.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "drain_agent_workers returned before active_run_children reached zero"
+        );
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain_agent_workers should finish promptly after active_run_children drops");
+        drain_thread.join().unwrap();
         assert_eq!(agent.active_run_child_count(), 0);
     }
 
