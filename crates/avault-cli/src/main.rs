@@ -1741,13 +1741,82 @@ fn spawn_child_with_opened_env(
 }
 
 #[cfg(unix)]
+const AGENT_RUN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg(unix)]
+const AGENT_RUN_SIGINT_GRACE: Duration = Duration::from_secs(1);
+#[cfg(unix)]
+const AGENT_RUN_SIGTERM_GRACE: Duration = Duration::from_secs(1);
+
+/// Wait for an isolated `avault __agent-run-helper` child process group, cancelling the entire
+/// group if the caller disconnects or the agent begins shutting down.
+///
+/// Once cancellation starts, the group leader `child` is intentionally left unreaped until after
+/// the final `SIGKILL` to `-child_pgid`. Keeping the leader unreaped locks `pgid` in the kernel
+/// so the OS cannot recycle it, and guarantees every same-group descendant — even one that
+/// ignores `SIGINT` or `SIGTERM` after the leader exits — receives the full escalation sequence
+/// before `child.wait()` reaps the leader.
+#[cfg(unix)]
+fn wait_agent_child_with_cancel(
+    child: &mut std::process::Child,
+    cancel_requested: impl Fn() -> bool,
+    sigint_grace: Duration,
+    sigterm_grace: Duration,
+) -> anyhow::Result<(ExitStatus, bool)> {
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed to wait for child command")?
+        {
+            return Ok((status, false));
+        }
+        if cancel_requested() {
+            let pgid = child.id();
+            let _ = avault_store::signal_process_group(
+                pgid,
+                avault_store::ProcessGroupSignal::Interrupt,
+            );
+            std::thread::sleep(sigint_grace);
+            let _ = avault_store::signal_process_group(
+                pgid,
+                avault_store::ProcessGroupSignal::Terminate,
+            );
+            std::thread::sleep(sigterm_grace);
+            let _ =
+                avault_store::signal_process_group(pgid, avault_store::ProcessGroupSignal::Kill);
+            let _ = child.kill();
+            let status = child
+                .wait()
+                .context("failed to reap cancelled child command")?;
+            return Ok((status, true));
+        }
+        std::thread::sleep(AGENT_RUN_POLL_INTERVAL);
+    }
+}
+
+#[cfg(unix)]
 fn run_agent_child_with_opened_env(
     command: &[OsString],
     opened: Vec<OpenedSecret>,
     envelope_stdin: bool,
+    agent: &AgentShared,
+    peer_stream: Option<&UnixStream>,
 ) -> anyhow::Result<u8> {
+    if peer_stream.is_some_and(avault_store::unix_stream_peer_disconnected) {
+        bail!("agent client disconnected before delivery");
+    }
+    let Some(_run_guard) = agent.begin_run_child() else {
+        bail!("agent is shutting down");
+    };
     let mut child = spawn_agent_run_helper(command, opened, envelope_stdin)?;
-    let status = child.wait().context("failed to wait for child command")?;
+    let (status, _cancelled) = wait_agent_child_with_cancel(
+        &mut child,
+        || {
+            agent.is_shutting_down()
+                || peer_stream.is_some_and(avault_store::unix_stream_peer_disconnected)
+        },
+        AGENT_RUN_SIGINT_GRACE,
+        AGENT_RUN_SIGTERM_GRACE,
+    )?;
     Ok(status_to_exit_code(status))
 }
 
@@ -1806,7 +1875,8 @@ fn spawn_agent_run_helper(
         .args(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::inherit())
+        .process_group(0);
     let mut child = helper.spawn().context("failed to spawn agent run helper")?;
     let write_result = match child.stdin.as_mut() {
         Some(stdin) => write_agent_run_helper_frame(stdin, &opened),
@@ -1816,6 +1886,8 @@ fn spawn_agent_run_helper(
     drop(opened);
     drop(child.stdin.take());
     if let Err(err) = write_result {
+        let _ =
+            avault_store::signal_process_group(child.id(), avault_store::ProcessGroupSignal::Kill);
         let _ = child.kill();
         let _ = child.wait();
         return Err(err).context("failed to send secrets to agent run helper");
@@ -3913,6 +3985,7 @@ struct AgentShared {
     master: AgentMasterCache,
     shutting_down: AtomicBool,
     critical_commits: AtomicUsize,
+    active_run_children: AtomicUsize,
 }
 
 #[cfg(unix)]
@@ -3926,6 +3999,16 @@ impl Drop for CriticalCommitGuard<'_> {
 }
 
 #[cfg(unix)]
+struct ActiveRunChildGuard<'a>(&'a AgentShared);
+
+#[cfg(unix)]
+impl Drop for ActiveRunChildGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_run_children.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
 impl AgentShared {
     fn new(keypair: BlindBoxKeypair, source: AgentMasterSource, idle_timeout: Duration) -> Self {
         Self {
@@ -3934,6 +4017,7 @@ impl AgentShared {
             master: AgentMasterCache::new(source, idle_timeout),
             shutting_down: AtomicBool::new(false),
             critical_commits: AtomicUsize::new(0),
+            active_run_children: AtomicUsize::new(0),
         }
     }
 
@@ -3955,6 +4039,22 @@ impl AgentShared {
 
     fn critical_commit_count(&self) -> usize {
         self.critical_commits.load(Ordering::SeqCst)
+    }
+
+    /// Register an active `deliver.run` child process group so shutdown drains its cancellation
+    /// sequence and reaping before the agent exits.
+    fn begin_run_child(&self) -> Option<ActiveRunChildGuard<'_>> {
+        self.active_run_children.fetch_add(1, Ordering::SeqCst);
+        let guard = ActiveRunChildGuard(self);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            drop(guard);
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn active_run_child_count(&self) -> usize {
+        self.active_run_children.load(Ordering::SeqCst)
     }
 
     fn state(&self) -> anyhow::Result<MutexGuard<'_, AgentState>> {
@@ -4361,9 +4461,14 @@ fn run_agent_connection(mut stream: UnixStream, agent: &AgentShared) -> anyhow::
                 return Err(err);
             }
         };
-        let response = handle_agent_frame(frame.as_slice(), agent);
+        let response = handle_agent_frame(frame.as_slice(), agent, Some(&stream));
         drop(frame);
-        write_agent_frame(&mut stream, &response)?;
+        if let Err(err) = write_agent_frame(&mut stream, &response) {
+            if avault_store::unix_stream_peer_disconnected(&stream) {
+                return Ok(());
+            }
+            return Err(err);
+        }
         if agent.is_shutting_down() {
             return Ok(());
         }
@@ -4406,9 +4511,9 @@ fn drain_agent_workers(admission: &AgentAdmission, agent: &AgentShared, timeout:
     while admission.active_count() > 0 && Instant::now() < deadline {
         std::thread::sleep(AGENT_DRAIN_POLL_INTERVAL);
     }
-    // Never exit mid-atomic-write of a secret file even if the general drain deadline passed:
-    // wait for any already-started critical commit to finish renaming or unlinking its temp file.
-    while agent.critical_commit_count() > 0 {
+    // Never exit mid-atomic-write of a secret file or mid-cancellation of an isolated deliver.run
+    // child group even if the general drain deadline passed.
+    while agent.critical_commit_count() > 0 || agent.active_run_child_count() > 0 {
         std::thread::sleep(AGENT_DRAIN_POLL_INTERVAL);
     }
 }
@@ -4563,7 +4668,11 @@ fn validate_agent_home_ancestors(parent: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn handle_agent_frame(frame: &[u8], agent: &AgentShared) -> Zeroizing<Vec<u8>> {
+fn handle_agent_frame(
+    frame: &[u8],
+    agent: &AgentShared,
+    peer_stream: Option<&UnixStream>,
+) -> Zeroizing<Vec<u8>> {
     if agent.is_shutting_down() {
         return Zeroizing::new(
             serde_json::to_vec(&agent_error_response(&anyhow!("agent is shutting down")))
@@ -4573,7 +4682,7 @@ fn handle_agent_frame(frame: &[u8], agent: &AgentShared) -> Zeroizing<Vec<u8>> {
     let response = system::agent::dispatch(frame, agent).and_then(|system| match system {
         Some(bytes) => Ok(bytes),
         None => Ok(Zeroizing::new(serde_json::to_vec(
-            &handle_agent_frame_inner(frame, agent)?,
+            &handle_agent_frame_inner(frame, agent, peer_stream)?,
         )?)),
     });
     response.unwrap_or_else(|err| {
@@ -4588,6 +4697,7 @@ fn handle_agent_frame(frame: &[u8], agent: &AgentShared) -> Zeroizing<Vec<u8>> {
 fn handle_agent_frame_inner(
     frame: &[u8],
     agent: &AgentShared,
+    peer_stream: Option<&UnixStream>,
 ) -> anyhow::Result<serde_json::Value> {
     let request: AgentRequest =
         serde_json::from_slice(frame).map_err(|_| anyhow!("agent frame JSON is invalid"))?;
@@ -4722,6 +4832,9 @@ fn handle_agent_frame_inner(
                 bail!("deliver run requires at least one secret");
             }
             reject_agent_env_one_shot_fields(&secrets)?;
+            if peer_stream.is_some_and(avault_store::unix_stream_peer_disconnected) {
+                bail!("agent client disconnected before delivery");
+            }
             let scope = grant_key_from_id(grant_id)?;
             let needs_standard_master = secrets.iter().any(|s| s.tier == SecretTier::Standard);
             let entries =
@@ -4730,7 +4843,8 @@ fn handle_agent_frame_inner(
                 })?;
             let opened = materialize_opened_entries(entries)?;
             let command: Vec<OsString> = command.into_iter().map(OsString::from).collect();
-            let exit_code = run_agent_child_with_opened_env(&command, opened, true)?;
+            let exit_code =
+                run_agent_child_with_opened_env(&command, opened, true, agent, peer_stream)?;
             agent_ok(AgentRunOutput { exit_code })
         }
         AgentRequest::DeliverFetch(request) => {
@@ -5502,6 +5616,7 @@ mod tests {
             serde_json::from_slice(&handle_agent_frame(
                 &serde_json::to_vec(&request).unwrap(),
                 agent,
+                None,
             ))
             .unwrap()
         }
@@ -6352,13 +6467,82 @@ mod tests {
         assert!(err.to_string().contains("agent is shutting down"));
 
         // Any new frame dispatched on an existing connection must also be rejected.
-        let raw_resp = handle_agent_frame(br#"{"type":"pubkey"}"#, &agent);
+        let raw_resp = handle_agent_frame(br#"{"type":"pubkey"}"#, &agent, None);
         let parsed: serde_json::Value = serde_json::from_slice(raw_resp.as_slice()).unwrap();
         assert_eq!(parsed["ok"], false);
         assert!(parsed["error"]
             .as_str()
             .unwrap()
             .contains("agent is shutting down"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_agent_child_skips_spawn_when_peer_already_disconnected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("must-not-run");
+        let agent = AgentShared::new(
+            avault_core::generate_blind_box_keypair(),
+            AgentMasterSource::Store(Box::new(|_| bail!("unused"))),
+            Duration::from_secs(60),
+        );
+        let (server, client) = UnixStream::pair().unwrap();
+        drop(client);
+
+        let command = vec![
+            OsString::from("/bin/sh"),
+            OsString::from("-c"),
+            OsString::from(format!("touch \"{}\"", marker.display())),
+        ];
+        let opened = vec![OpenedSecret {
+            name: "SECRET".to_string(),
+            plaintext: Zeroizing::new(b"value".to_vec()),
+        }];
+        let err = run_agent_child_with_opened_env(&command, opened, true, &agent, Some(&server))
+            .unwrap_err();
+        assert!(err.to_string().contains("disconnected before delivery"));
+        assert!(!marker.exists());
+        assert_eq!(agent.active_run_child_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn begin_shutdown_rejects_new_run_children_and_drain_waits_for_active_guard() {
+        let agent = Arc::new(AgentShared::new(
+            avault_core::generate_blind_box_keypair(),
+            AgentMasterSource::Store(Box::new(|_| bail!("unused"))),
+            Duration::from_secs(60),
+        ));
+        let admission = AgentAdmission::new(4);
+        let guard = agent.begin_run_child().expect("guard before shutdown");
+        assert_eq!(agent.active_run_child_count(), 1);
+
+        agent.begin_shutdown();
+        assert!(agent.begin_run_child().is_none());
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let agent_for_drain = Arc::clone(&agent);
+        let admission_for_drain = Arc::clone(&admission);
+        let drain_thread = std::thread::spawn(move || {
+            drain_agent_workers(
+                &admission_for_drain,
+                &agent_for_drain,
+                Duration::from_millis(10),
+            );
+            let _ = done_tx.send(());
+        });
+        // Even past the 10ms general drain timeout, drain must remain blocked while `guard` lives.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "drain_agent_workers returned before active_run_children reached zero"
+        );
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain_agent_workers should finish promptly after active_run_children drops");
+        drain_thread.join().unwrap();
+        assert_eq!(agent.active_run_child_count(), 0);
     }
 
     #[cfg(unix)]

@@ -1799,6 +1799,251 @@ fn agent_deliver_run_clears_inherited_env_and_delivers_secret() {
 }
 
 #[test]
+fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
+    use std::io::Write;
+    use std::net::Shutdown;
+    use std::time::{Duration, Instant};
+
+    fn pid_is_alive(pid: u32) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// Distinguishes a live process from an unreaped orphan zombie (e.g. under a container PID 1
+    /// that does not reap orphans on Linux). Direct children still use `pid_is_alive` to require
+    /// reaping by `avault agent`.
+    fn pid_is_running_non_zombie(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let Some((_, after_comm)) = stat.rsplit_once(')') else {
+                return false;
+            };
+            let state = after_comm.trim_start().chars().next();
+            !matches!(state, None | Some('Z') | Some('X'))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Ok(output) = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+            else {
+                return false;
+            };
+            if !output.status.success() {
+                return false;
+            }
+            let stat = String::from_utf8_lossy(&output.stdout);
+            let trimmed = stat.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('Z')
+        }
+    }
+
+    fn wait_for_file(path: &std::path::Path, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(path) {
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {}", path.display());
+    }
+
+    fn wait_for_pid_reaped(pid: u32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !pid_is_alive(pid) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "direct child pid {pid} was still alive/unreaped after {:?}",
+            timeout
+        );
+    }
+
+    fn wait_for_descendant_stopped(pid: u32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !pid_is_running_non_zombie(pid) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("descendant pid {pid} was still running after {:?}", timeout);
+    }
+
+    fn send_frame_only(stream: &mut UnixStream, body: serde_json::Value) {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let len = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+        stream.write_all(&len).unwrap();
+        stream.write_all(&bytes).unwrap();
+        stream.flush().unwrap();
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("run").join("avault.sock");
+    let mut agent = spawn_agent_command(&socket, 60)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut control = connect_agent(&socket);
+    let pubkey = agent_request(&mut control, json!({"type": "pubkey"}));
+    let public_key = pubkey["result"]["public_key"].as_str().unwrap();
+    let dek = [0x6bu8; 32];
+    let approval_nonce = b"agent-run-cancel-01";
+    let approval_expires_at = future_expiry();
+    let grant = agent_request(
+        &mut control,
+        json!({
+            "type": "grant",
+            "grant_id": "run-cancel",
+            "ttl_secs": 60,
+            "deks": [
+                {
+                    "name": "API_TOKEN",
+                    "dek_blindbox": fixed_blind_box(
+                        public_key,
+                        &dek,
+                        &aad_agent_deliver("run-cancel", "API_TOKEN", approval_nonce, approval_expires_at, 60)
+                    ),
+                    "approval": approval_json(approval_nonce, approval_expires_at)
+                }
+            ]
+        }),
+    );
+    assert_eq!(grant["ok"], true);
+    let envelope = envelope_encrypted_with_dek("API_TOKEN", &dek, b"cancel-secret");
+    drop(control);
+
+    // 1. Mixed dispositions: leader exits immediately on SIGINT while its same-group descendant
+    //    ignores both SIGINT and SIGTERM. The agent must keep the leader unreaped through full
+    //    escalation so the descendant is still killed via SIGKILL, then reap the leader.
+    let mixed_ready = tmp.path().join("mixed-ready.txt");
+    let mixed_trap = tmp.path().join("mixed-trap.txt");
+    let mut run1 = connect_agent(&socket);
+    send_frame_only(
+        &mut run1,
+        json!({
+            "type": "deliver.run",
+            "grant_id": "run-cancel",
+            "command": [
+                "/bin/sh",
+                "-c",
+                format!(
+                    "trap 'echo got_int > \"{}\"; exit 130' INT; /bin/sh -c \"trap '' INT TERM; sleep 60\" & sub=$!; printf '%s %s\\n' $$ \"$sub\" > \"{}\"; while true; do sleep 1; done",
+                    mixed_trap.display(),
+                    mixed_ready.display()
+                )
+            ],
+            "secrets": [
+                {"name": "API_TOKEN", "tier": "protected", "env": "API_TOKEN", "envelope": envelope}
+            ]
+        }),
+    );
+    let mixed_pids = wait_for_file(&mixed_ready, Duration::from_secs(5));
+    let mut parts = mixed_pids.split_whitespace();
+    let leader1_pid: u32 = parts.next().unwrap().parse().unwrap();
+    let stubborn_descendant_pid: u32 = parts.next().unwrap().parse().unwrap();
+    assert!(pid_is_alive(leader1_pid));
+    assert!(pid_is_running_non_zombie(stubborn_descendant_pid));
+    drop(run1);
+    assert_eq!(
+        wait_for_file(&mixed_trap, Duration::from_secs(3)).trim(),
+        "got_int"
+    );
+    wait_for_descendant_stopped(stubborn_descendant_pid, Duration::from_secs(6));
+    wait_for_pid_reaped(leader1_pid, Duration::from_secs(6));
+
+    // 2. Both leader and descendant ignore SIGINT and SIGTERM -> both killed after grace.
+    let stubborn_ready = tmp.path().join("stubborn-ready.txt");
+    let mut run2 = connect_agent(&socket);
+    send_frame_only(
+        &mut run2,
+        json!({
+            "type": "deliver.run",
+            "grant_id": "run-cancel",
+            "command": [
+                "/bin/sh",
+                "-c",
+                format!(
+                    "trap '' INT TERM; sleep 60 & sub=$!; printf '%s %s\\n' $$ \"$sub\" > \"{}\"; wait",
+                    stubborn_ready.display()
+                )
+            ],
+            "secrets": [
+                {"name": "API_TOKEN", "tier": "protected", "env": "API_TOKEN", "envelope": envelope}
+            ]
+        }),
+    );
+    let pids_text = wait_for_file(&stubborn_ready, Duration::from_secs(5));
+    let mut parts2 = pids_text.split_whitespace();
+    let child2_pid: u32 = parts2.next().unwrap().parse().unwrap();
+    let grandchild2_pid: u32 = parts2.next().unwrap().parse().unwrap();
+    assert!(pid_is_alive(child2_pid));
+    assert!(pid_is_running_non_zombie(grandchild2_pid));
+    drop(run2);
+    wait_for_descendant_stopped(grandchild2_pid, Duration::from_secs(6));
+    wait_for_pid_reaped(child2_pid, Duration::from_secs(6));
+
+    // 3. Write-half-closed caller (shutdown(Write) while still reading response) must NOT be
+    //    cancelled and must receive its normal response on a fresh connection.
+    let mut half_closed = connect_agent(&socket);
+    send_frame_only(
+        &mut half_closed,
+        json!({
+            "type": "deliver.run",
+            "grant_id": "run-cancel",
+            "command": ["/bin/sh", "-c", r#"sleep 0.15; test "$API_TOKEN" = "cancel-secret""#],
+            "secrets": [
+                {"name": "API_TOKEN", "tier": "protected", "env": "API_TOKEN", "envelope": envelope}
+            ]
+        }),
+    );
+    half_closed.shutdown(Shutdown::Write).unwrap();
+    let mut len_buf = [0u8; 4];
+    half_closed.read_exact(&mut len_buf).unwrap();
+    let mut resp_buf = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+    half_closed.read_exact(&mut resp_buf).unwrap();
+    let half_closed_resp: serde_json::Value = serde_json::from_slice(&resp_buf).unwrap();
+    assert_eq!(half_closed_resp["ok"], true);
+    assert_eq!(half_closed_resp["result"]["exit_code"], 0);
+    drop(half_closed);
+
+    // 4. Fresh connection after all cancellations succeeds cleanly (admission & permit release).
+    let mut fresh = connect_agent(&socket);
+    let ok_run = agent_request(
+        &mut fresh,
+        json!({
+            "type": "deliver.run",
+            "grant_id": "run-cancel",
+            "command": ["/bin/sh", "-c", r#"test "$API_TOKEN" = "cancel-secret""#],
+            "secrets": [
+                {"name": "API_TOKEN", "tier": "protected", "env": "API_TOKEN", "envelope": envelope}
+            ]
+        }),
+    );
+    assert_eq!(ok_run["ok"], true);
+    assert_eq!(ok_run["result"]["exit_code"], 0);
+
+    let _ = agent.kill();
+    let _ = agent.wait();
+}
+
+#[test]
 fn agent_deliver_run_mixes_standard_and_protected_in_one_child() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("run").join("avault.sock");

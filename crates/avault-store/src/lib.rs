@@ -420,6 +420,129 @@ fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Signals that the resident agent may forward to an isolated `deliver run` child process group.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessGroupSignal {
+    Interrupt,
+    Terminate,
+    Kill,
+}
+
+/// Deliver a signal to every process in Unix process group `pgid` (`kill(-pgid, sig)`).
+///
+/// Rejects `pgid <= 1` so `kill(0, ...)` (the agent's own process group) and `kill(-1, ...)`
+/// (all user processes) can never be invoked. Callers must only invoke this while the group
+/// leader child has not yet been reaped so the OS cannot have recycled `pgid`.
+#[cfg(unix)]
+pub fn signal_process_group(pgid: u32, signal: ProcessGroupSignal) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(pgid)
+        .ok()
+        .filter(|&pid| pid > 1)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "process group id must be > 1",
+            )
+        })?;
+    let sig = match signal {
+        ProcessGroupSignal::Interrupt => libc::SIGINT,
+        ProcessGroupSignal::Terminate => libc::SIGTERM,
+        ProcessGroupSignal::Kill => libc::SIGKILL,
+    };
+    // Safety invariant: `pid > 1` is checked above, so `-pid < -1` targets only the specific
+    // process group owned by the still-unreaped child leader, never 0 or -1.
+    let rc = unsafe { libc::kill(-pid, sig) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(err)
+}
+
+/// Non-destructively report whether the peer of a Unix stream socket has closed its descriptor
+/// (full `close()`, process exit, or crash).
+///
+/// Full-close contract: callers must close the socket descriptor to cancel an in-flight
+/// `deliver.run`; a caller that only closes its write half (`shutdown(Write)`) while keeping the
+/// socket open to read its reply is NOT reported as disconnected. `shutdown(Read)` alone without
+/// closing the descriptor is intentionally outside this contract on Unix stream sockets.
+#[cfg(target_os = "macos")]
+pub fn unix_stream_peer_disconnected(stream: &impl AsFd) -> bool {
+    let fd = stream.as_fd().as_raw_fd();
+    // Safety invariant: `kqueue()` creates a fresh local descriptor that we close unconditionally
+    // before returning.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return false;
+    }
+    struct CloseFd(libc::c_int);
+    impl Drop for CloseFd {
+        fn drop(&mut self) {
+            // Safety invariant: `self.0` is the owned kqueue fd returned by `kqueue()` above.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let _kq_guard = CloseFd(kq);
+    let change = libc::kevent {
+        ident: fd as usize,
+        filter: libc::EVFILT_WRITE,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let mut out = libc::kevent {
+        ident: 0,
+        filter: 0,
+        flags: 0,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // Safety invariant: `change`, `out`, and `timeout` are valid stack-allocated structs for a
+    // single non-blocking `kevent` probe on the open borrowed `fd`.
+    let rc = unsafe { libc::kevent(kq, &change, 1, &mut out, 1, &timeout) };
+    if rc <= 0 {
+        return false;
+    }
+    (out.flags & (libc::EV_EOF | libc::EV_ERROR)) != 0
+}
+
+/// Non-destructively report whether the peer of a Unix stream socket has closed its descriptor
+/// (full `close()`, process exit, or crash).
+///
+/// Full-close contract: callers must close the socket descriptor to cancel an in-flight
+/// `deliver.run`; on Linux `AF_UNIX`, a client-side `shutdown(Write)` sets only
+/// `POLLIN`/`POLLRDHUP` (so half-closed callers still reading a reply are preserved), whereas
+/// full close sets `POLLHUP`. `shutdown(Read)` alone without closing the descriptor is
+/// intentionally outside this contract.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn unix_stream_peer_disconnected(stream: &impl AsFd) -> bool {
+    let fd = stream.as_fd().as_raw_fd();
+    let mut pfd = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    // Safety invariant: `pfd` points to one valid `pollfd` struct for the open borrowed `fd`
+    // with timeout 0 (non-blocking).
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
 /// Return the default P1 master-key path: `$AVAULT_HOME/machine.key` or
 /// `$HOME/.avibe/state/vault/machine.key`.
 pub fn default_master_key_path() -> anyhow::Result<PathBuf> {
@@ -4074,5 +4197,43 @@ mod tests {
         assert!(base <= start);
         assert!(base + span >= start + len);
         assert!(span >= len);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_process_group_rejects_zero_and_init_pgids() {
+        for bad in [0u32, 1u32] {
+            let err = signal_process_group(bad, ProcessGroupSignal::Interrupt).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_stream_peer_disconnected_detects_close_without_consuming_bytes() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        assert!(!unix_stream_peer_disconnected(&server));
+
+        client.write_all(b"x").unwrap();
+        assert!(!unix_stream_peer_disconnected(&server));
+
+        let mut buf = [0u8; 1];
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"x");
+
+        // Closing only the client's write half leaves the response direction open.
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(!unix_stream_peer_disconnected(&server));
+        server.write_all(b"y").unwrap();
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"y");
+
+        // Full close drops the response direction and must report disconnected.
+        drop(client);
+        assert!(unix_stream_peer_disconnected(&server));
     }
 }
