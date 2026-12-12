@@ -1801,6 +1801,7 @@ fn agent_deliver_run_clears_inherited_env_and_delivers_secret() {
 #[test]
 fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
     use std::io::Write;
+    use std::net::Shutdown;
     use std::time::{Duration, Instant};
 
     fn pid_is_alive(pid: u32) -> bool {
@@ -1811,6 +1812,38 @@ fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
+    }
+
+    /// Distinguishes a live process from an unreaped orphan zombie (e.g. under a container PID 1
+    /// that does not reap orphans on Linux). Direct children still use `pid_is_alive` to require
+    /// reaping by `avault agent`.
+    fn pid_is_running_non_zombie(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let Some((_, after_comm)) = stat.rsplit_once(')') else {
+                return false;
+            };
+            let state = after_comm.trim_start().chars().next();
+            !matches!(state, None | Some('Z') | Some('X'))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Ok(output) = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+            else {
+                return false;
+            };
+            if !output.status.success() {
+                return false;
+            }
+            let stat = String::from_utf8_lossy(&output.stdout);
+            let trimmed = stat.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('Z')
+        }
     }
 
     fn wait_for_file(path: &std::path::Path, timeout: Duration) -> String {
@@ -1826,7 +1859,7 @@ fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
         panic!("timed out waiting for {}", path.display());
     }
 
-    fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+    fn wait_for_pid_reaped(pid: u32, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if !pid_is_alive(pid) {
@@ -1834,7 +1867,21 @@ fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        panic!("pid {pid} was still alive after {:?}", timeout);
+        panic!(
+            "direct child pid {pid} was still alive/unreaped after {:?}",
+            timeout
+        );
+    }
+
+    fn wait_for_descendant_stopped(pid: u32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !pid_is_running_non_zombie(pid) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("descendant pid {pid} was still running after {:?}", timeout);
     }
 
     fn send_frame_only(stream: &mut UnixStream, body: serde_json::Value) {
@@ -1880,10 +1927,13 @@ fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
     );
     assert_eq!(grant["ok"], true);
     let envelope = envelope_encrypted_with_dek("API_TOKEN", &dek, b"cancel-secret");
+    drop(control);
 
-    // 1. Child that handles SIGINT receives SIGINT promptly when caller disconnects.
-    let int_ready = tmp.path().join("int-ready.txt");
-    let int_trap = tmp.path().join("int-trap.txt");
+    // 1. Mixed dispositions: leader exits immediately on SIGINT while its same-group descendant
+    //    ignores both SIGINT and SIGTERM. The agent must keep the leader unreaped through full
+    //    escalation so the descendant is still killed via SIGKILL, then reap the leader.
+    let mixed_ready = tmp.path().join("mixed-ready.txt");
+    let mixed_trap = tmp.path().join("mixed-trap.txt");
     let mut run1 = connect_agent(&socket);
     send_frame_only(
         &mut run1,
@@ -1894,9 +1944,9 @@ fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
                 "/bin/sh",
                 "-c",
                 format!(
-                    "trap 'echo got_int > \"{}\"; exit 130' INT; echo $$ > \"{}\"; while true; do sleep 1; done",
-                    int_trap.display(),
-                    int_ready.display()
+                    "trap 'echo got_int > \"{}\"; exit 130' INT; /bin/sh -c \"trap '' INT TERM; sleep 60\" & sub=$!; printf '%s %s\\n' $$ \"$sub\" > \"{}\"; while true; do sleep 1; done",
+                    mixed_trap.display(),
+                    mixed_ready.display()
                 )
             ],
             "secrets": [
@@ -1904,20 +1954,21 @@ fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
             ]
         }),
     );
-    let child1_pid: u32 = wait_for_file(&int_ready, Duration::from_secs(5))
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(pid_is_alive(child1_pid));
+    let mixed_pids = wait_for_file(&mixed_ready, Duration::from_secs(5));
+    let mut parts = mixed_pids.split_whitespace();
+    let leader1_pid: u32 = parts.next().unwrap().parse().unwrap();
+    let stubborn_descendant_pid: u32 = parts.next().unwrap().parse().unwrap();
+    assert!(pid_is_alive(leader1_pid));
+    assert!(pid_is_running_non_zombie(stubborn_descendant_pid));
     drop(run1);
     assert_eq!(
-        wait_for_file(&int_trap, Duration::from_secs(3)).trim(),
+        wait_for_file(&mixed_trap, Duration::from_secs(3)).trim(),
         "got_int"
     );
-    wait_for_pid_exit(child1_pid, Duration::from_secs(3));
+    wait_for_descendant_stopped(stubborn_descendant_pid, Duration::from_secs(6));
+    wait_for_pid_reaped(leader1_pid, Duration::from_secs(6));
 
-    // 2. Child (and grandchild in its process group) that ignores SIGINT and SIGTERM is killed
-    //    via SIGKILL after the grace window, and the agent stays healthy for subsequent requests.
+    // 2. Both leader and descendant ignore SIGINT and SIGTERM -> both killed after grace.
     let stubborn_ready = tmp.path().join("stubborn-ready.txt");
     let mut run2 = connect_agent(&socket);
     send_frame_only(
@@ -1939,18 +1990,43 @@ fn agent_deliver_run_cancels_child_process_group_on_client_disconnect() {
         }),
     );
     let pids_text = wait_for_file(&stubborn_ready, Duration::from_secs(5));
-    let mut parts = pids_text.split_whitespace();
-    let child2_pid: u32 = parts.next().unwrap().parse().unwrap();
-    let grandchild_pid: u32 = parts.next().unwrap().parse().unwrap();
+    let mut parts2 = pids_text.split_whitespace();
+    let child2_pid: u32 = parts2.next().unwrap().parse().unwrap();
+    let grandchild2_pid: u32 = parts2.next().unwrap().parse().unwrap();
     assert!(pid_is_alive(child2_pid));
-    assert!(pid_is_alive(grandchild_pid));
+    assert!(pid_is_running_non_zombie(grandchild2_pid));
     drop(run2);
-    wait_for_pid_exit(child2_pid, Duration::from_secs(6));
-    wait_for_pid_exit(grandchild_pid, Duration::from_secs(6));
+    wait_for_descendant_stopped(grandchild2_pid, Duration::from_secs(6));
+    wait_for_pid_reaped(child2_pid, Duration::from_secs(6));
 
-    // 3. Uninterrupted run still succeeds identically afterwards.
+    // 3. Write-half-closed caller (shutdown(Write) while still reading response) must NOT be
+    //    cancelled and must receive its normal response on a fresh connection.
+    let mut half_closed = connect_agent(&socket);
+    send_frame_only(
+        &mut half_closed,
+        json!({
+            "type": "deliver.run",
+            "grant_id": "run-cancel",
+            "command": ["/bin/sh", "-c", r#"sleep 0.15; test "$API_TOKEN" = "cancel-secret""#],
+            "secrets": [
+                {"name": "API_TOKEN", "tier": "protected", "env": "API_TOKEN", "envelope": envelope}
+            ]
+        }),
+    );
+    half_closed.shutdown(Shutdown::Write).unwrap();
+    let mut len_buf = [0u8; 4];
+    half_closed.read_exact(&mut len_buf).unwrap();
+    let mut resp_buf = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+    half_closed.read_exact(&mut resp_buf).unwrap();
+    let half_closed_resp: serde_json::Value = serde_json::from_slice(&resp_buf).unwrap();
+    assert_eq!(half_closed_resp["ok"], true);
+    assert_eq!(half_closed_resp["result"]["exit_code"], 0);
+    drop(half_closed);
+
+    // 4. Fresh connection after all cancellations succeeds cleanly (admission & permit release).
+    let mut fresh = connect_agent(&socket);
     let ok_run = agent_request(
-        &mut control,
+        &mut fresh,
         json!({
             "type": "deliver.run",
             "grant_id": "run-cancel",

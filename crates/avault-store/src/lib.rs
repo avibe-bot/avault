@@ -463,13 +463,67 @@ pub fn signal_process_group(pgid: u32, signal: ProcessGroupSignal) -> std::io::R
     Err(err)
 }
 
-/// Non-destructively report whether the peer of a Unix stream socket has closed or reset its side.
-#[cfg(unix)]
+/// Non-destructively report whether the peer of a Unix stream socket can no longer receive a
+/// response (full close, crash, or read-half shutdown). A caller that only closed its write half
+/// (`shutdown(Write)`) while still waiting to read a reply is NOT reported as disconnected.
+#[cfg(target_os = "macos")]
+pub fn unix_stream_peer_disconnected(stream: &impl AsFd) -> bool {
+    let fd = stream.as_fd().as_raw_fd();
+    // Safety invariant: `kqueue()` creates a fresh local descriptor that we close unconditionally
+    // before returning.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return false;
+    }
+    struct CloseFd(libc::c_int);
+    impl Drop for CloseFd {
+        fn drop(&mut self) {
+            // Safety invariant: `self.0` is the owned kqueue fd returned by `kqueue()` above.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let _kq_guard = CloseFd(kq);
+    let change = libc::kevent {
+        ident: fd as usize,
+        filter: libc::EVFILT_WRITE,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let mut out = libc::kevent {
+        ident: 0,
+        filter: 0,
+        flags: 0,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // Safety invariant: `change`, `out`, and `timeout` are valid stack-allocated structs for a
+    // single non-blocking `kevent` probe on the open borrowed `fd`.
+    let rc = unsafe { libc::kevent(kq, &change, 1, &mut out, 1, &timeout) };
+    if rc <= 0 {
+        return false;
+    }
+    (out.flags & (libc::EV_EOF | libc::EV_ERROR)) != 0
+}
+
+/// Non-destructively report whether the peer of a Unix stream socket can no longer receive a
+/// response (full close, crash, or read-half shutdown). On Linux `AF_UNIX`, a client-side
+/// `shutdown(Write)` sets only `POLLIN`/`POLLRDHUP`, whereas full close or `shutdown(Read)` sets
+/// `POLLHUP`/`POLLERR`.
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn unix_stream_peer_disconnected(stream: &impl AsFd) -> bool {
     let fd = stream.as_fd().as_raw_fd();
     let mut pfd = libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events: 0,
         revents: 0,
     };
     // Safety invariant: `pfd` points to one valid `pollfd` struct for the open borrowed `fd`
@@ -478,33 +532,7 @@ pub fn unix_stream_peer_disconnected(stream: &impl AsFd) -> bool {
     if rc <= 0 {
         return false;
     }
-    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-        return true;
-    }
-    if (pfd.revents & libc::POLLIN) != 0 {
-        let mut byte = 0u8;
-        // Safety invariant: `byte` is a valid 1-byte buffer; `MSG_PEEK | MSG_DONTWAIT` inspects
-        // without consuming buffered bytes or blocking the worker thread.
-        let n = unsafe {
-            libc::recv(
-                fd,
-                (&mut byte as *mut u8).cast::<libc::c_void>(),
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        };
-        if n == 0 {
-            return true;
-        }
-        if n < 0 {
-            let kind = std::io::Error::last_os_error().kind();
-            return !matches!(
-                kind,
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-            );
-        }
-    }
-    false
+    (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
 /// Return the default P1 master-key path: `$AVAULT_HOME/machine.key` or
@@ -4176,6 +4204,7 @@ mod tests {
     #[test]
     fn unix_stream_peer_disconnected_detects_close_without_consuming_bytes() {
         use std::io::{Read, Write};
+        use std::net::Shutdown;
         use std::os::unix::net::UnixStream;
 
         let (mut server, mut client) = UnixStream::pair().unwrap();
@@ -4188,6 +4217,14 @@ mod tests {
         server.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"x");
 
+        // Closing only the client's write half leaves the response direction open.
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(!unix_stream_peer_disconnected(&server));
+        server.write_all(b"y").unwrap();
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"y");
+
+        // Full close drops the response direction and must report disconnected.
         drop(client);
         assert!(unix_stream_peer_disconnected(&server));
     }
