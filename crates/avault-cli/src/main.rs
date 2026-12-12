@@ -1385,11 +1385,29 @@ struct ReboxRequest {
     items: Vec<ReboxItemRequest>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReboxSealedInput {
+    ciphertext: String,
+    nonce: String,
+    wrap_meta: String,
+}
+
+impl ReboxSealedInput {
+    fn to_sealed(&self) -> avault_core::Sealed {
+        avault_core::Sealed {
+            ciphertext: self.ciphertext.clone(),
+            nonce: self.nonce.clone(),
+            wrap_meta: self.wrap_meta.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReboxItemRequest {
     name: String,
-    envelope: avault_core::Sealed,
+    envelope: ReboxSealedInput,
 }
 
 #[derive(Debug, Serialize)]
@@ -1459,9 +1477,7 @@ fn validate_rebox_request(request: &ReboxRequest) -> anyhow::Result<[u8; avault_
         if !seen_names.insert(item.name.as_str()) {
             bail!("duplicate record name in rebox request: {}", item.name);
         }
-        if avault_core::envelope_kind(&item.envelope)? != avault_core::EnvelopeKind::Legacy {
-            bail!("rebox only accepts Standard-tier static envelopes");
-        }
+        avault_core::validate_standard_wrap_meta(&item.envelope.wrap_meta)?;
     }
     Ok(recipient_pubkey)
 }
@@ -1474,7 +1490,8 @@ fn rebox_items_with_master(
 
     let mut sealed_items = Vec::with_capacity(request.items.len());
     for item in &request.items {
-        let mut plaintext = avault_core::open(master_key, &item.name, &item.envelope)
+        let sealed = item.envelope.to_sealed();
+        let mut plaintext = avault_core::open_strict_name(master_key, &item.name, &sealed)
             .with_context(|| format!("open failed for {}", item.name))?;
         let context =
             BlindBoxContext::standard_reveal(&request.request_id, &item.name, &recipient_pubkey);
@@ -1504,7 +1521,7 @@ fn rebox_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> an
     let unlock = read_store_unlock(config, input)?;
     let raw = read_json_input(input, "failed to read rebox JSON from stdin")?;
     let request: ReboxRequest =
-        serde_json::from_slice(raw.as_slice()).context("rebox JSON is invalid")?;
+        serde_json::from_slice(raw.as_slice()).map_err(|_| anyhow!("rebox JSON is invalid"))?;
     validate_rebox_request(&request)?;
     let master = load_existing_master_from_unlock(&unlock)?;
     let output = rebox_items_with_master(master.as_bytes(), &request);
@@ -6233,13 +6250,23 @@ mod tests {
         assert_eq!(plan_totp_target_unix(29, &[(30, 5), (20, 5)]).unwrap(), 30);
     }
 
+    fn rebox_sealed(sealed: &avault_core::Sealed) -> ReboxSealedInput {
+        ReboxSealedInput {
+            ciphertext: sealed.ciphertext.clone(),
+            nonce: sealed.nonce.clone(),
+            wrap_meta: sealed.wrap_meta.clone(),
+        }
+    }
+
     #[test]
     fn rebox_round_trip_single_and_multi_field_never_emits_plaintext() {
         let master = [0x42u8; avault_core::KEY_BYTES];
-        let env_user =
-            avault_core::seal(&master, "PROXY_LOGIN.username", b"proxy-user-01").unwrap();
-        let env_pass =
-            avault_core::seal(&master, "PROXY_LOGIN.password", b"s3cr3t-proxy-pass!").unwrap();
+        let env_user = rebox_sealed(
+            &avault_core::seal(&master, "PROXY_LOGIN.username", b"proxy-user-01").unwrap(),
+        );
+        let env_pass = rebox_sealed(
+            &avault_core::seal(&master, "PROXY_LOGIN.password", b"s3cr3t-proxy-pass!").unwrap(),
+        );
         let viewer = avault_core::generate_blind_box_keypair();
         let viewer_pk: [u8; avault_core::KEY_BYTES] = viewer.public_key_bytes().try_into().unwrap();
 
@@ -6291,9 +6318,11 @@ mod tests {
 
     #[test]
     fn rebox_rejects_system_secret_hd_seed_duplicates_low_order_and_bad_inputs() {
+        use base64::Engine as _;
+
         let master = [0x43u8; avault_core::KEY_BYTES];
         let viewer = avault_core::generate_blind_box_keypair();
-        let valid_env = avault_core::seal(&master, "PROXY_PASS", b"val").unwrap();
+        let valid_env = rebox_sealed(&avault_core::seal(&master, "PROXY_PASS", b"val").unwrap());
 
         // System-secret envelope (JSON with domain:"system") rejected at deserialization.
         let sys_env = avault_core::system_secret::seal_system_secret(
@@ -6312,9 +6341,43 @@ mod tests {
         });
         assert!(serde_json::from_value::<ReboxRequest>(sys_json).is_err());
 
+        // Conflicting domain field on a genuine Standard envelope rejected at deserialization.
+        let mut conflicting_env =
+            serde_json::to_value(avault_core::seal(&master, "PROXY_PASS", b"val").unwrap())
+                .unwrap();
+        conflicting_env["domain"] = serde_json::json!("system");
+        let conflicting_json = serde_json::json!({
+            "request_id": "vop_1",
+            "recipient_public_key": viewer.public_key_b64(),
+            "items": [{
+                "name": "PROXY_PASS",
+                "envelope": conflicting_env,
+            }]
+        });
+        assert!(serde_json::from_value::<ReboxRequest>(conflicting_json).is_err());
+
+        // Conflicting wrap_meta (Protected record_meta or unknown key) rejected before opening.
+        let mut protected_meta_env = valid_env.clone();
+        let mut meta_val: serde_json::Value =
+            serde_json::from_str(&protected_meta_env.wrap_meta).unwrap();
+        meta_val["record_meta"] = serde_json::json!({"kind": "keypair"});
+        protected_meta_env.wrap_meta = serde_json::to_string(&meta_val).unwrap();
+        assert!(rebox_items_with_master(
+            &master,
+            &ReboxRequest {
+                request_id: "vop_1".to_string(),
+                recipient_public_key: viewer.public_key_b64(),
+                items: vec![ReboxItemRequest {
+                    name: "PROXY_PASS".to_string(),
+                    envelope: protected_meta_env,
+                }],
+            },
+        )
+        .is_err());
+
         // Even with domain stripped, sys.* name is rejected before opening.
         let sys_val = serde_json::to_value(&sys_env).unwrap();
-        let stripped_sys_env = avault_core::Sealed {
+        let stripped_sys_env = ReboxSealedInput {
             ciphertext: sys_val["ciphertext"].as_str().unwrap().to_string(),
             nonce: sys_val["nonce"].as_str().unwrap().to_string(),
             wrap_meta: sys_val["wrap_meta"].as_str().unwrap().to_string(),
@@ -6346,7 +6409,8 @@ mod tests {
         .is_err());
 
         // HD seed envelope rejected before opening.
-        let hd_env = avault_core::seal_hd_seed(&master, "WALLET_SEED", &[9u8; 64]).unwrap();
+        let hd_env =
+            rebox_sealed(&avault_core::seal_hd_seed(&master, "WALLET_SEED", &[9u8; 64]).unwrap());
         assert!(rebox_items_with_master(
             &master,
             &ReboxRequest {

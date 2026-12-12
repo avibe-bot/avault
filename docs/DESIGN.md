@@ -597,6 +597,7 @@ master-derived and therefore not ephemeral. Current `purpose` and
 | keypair import | `keypair-import` | `name`, `curve`, `format` | empty |
 | agent delivery grant | `agent-deliver` | `grant_id`, `name`, approval, `ttl_secs` | `"agent-deliver"`, name, `ttl_secs_u64_be` |
 | agent signing grant | `agent-sign` | `grant_id`, `name`, `sign_scheme`, `digest`, approval, `ttl_secs` | `"agent-sign"`, scheme, raw 32-byte digest, `ttl_secs_u64_be` |
+| `rebox` | `standard-reveal` | `request_id` (in `grant_id` slot), `name`, `operation_hash` | `"standard-reveal"`, `request_id`, `name`, raw 32-byte `recipient_public_key` |
 
 For `keypair-import`, `curve` and `format` occupy the existing `sign_scheme`
 field as the UTF-8 string `ed25519:solana-cli-json` or `ed25519:base58-secret`;
@@ -1189,14 +1190,35 @@ Response:
 
 One-shot `avault rebox` lets an authenticated human viewer inspect or copy a Standard-tier
 static secret in their own browser without ever returning plaintext to Avibe (Python).
-`avault` unwraps each Standard-tier User Vault envelope (`machine-aesgcm-v1`, never
-`sys.*` runtime credentials or HD-seed envelopes), immediately HPKE-seals the plaintext
-to the viewer's ephemeral X25519 public key (`hpke-x25519-hkdfsha256-aes256gcm-v1`) under
-the domain-separated `standard-reveal` blind-box AAD binding `request_id`, exact record
-`name`, and `operation_hash = SHA-256(field("standard-reveal") || field(request_id) ||
-field(name) || field(recipient_public_key_bytes))`, zeroizes memory, and writes only the
-HPKE ciphertext boxes to stdout (`1..=128` items, no duplicate names, never creates a
-master key on read).
+`avault` validates the JSON request (aggregate stdin limit **2 MiB**, `1..=128` items, no
+duplicate names, no unknown envelope or `wrap_meta` fields, no CLI options, never creates a
+master key on read), unwraps each Standard-tier envelope with **strict name-bound AAD**
+(`avault:v1:<name>` only; no P0 empty-AAD fallback), immediately HPKE-seals the plaintext
+to the viewer's ephemeral X25519 public key (`hpke-x25519-hkdfsha256-aes256gcm-v1`),
+zeroizes intermediates, and writes only the HPKE ciphertext boxes to stdout atomically once
+every item succeeds (on any failure, stdout is empty and exit status is non-zero).
+
+**Custody boundary:** `avault rebox` cryptographically rejects `sys.*` runtime credentials
+(`SystemSecret`), HD wallet seeds (`HD_SEED_WRAP_SCHEME`), Protected records
+(`wrap_meta.record_meta` or non-machine wrap schemes), and P0 unauthenticated-name
+envelopes. Because legacy Standard static secrets, Standard single-keypair (`ed25519` /
+`secp256k1`) secrets, and Standard TOTP seeds all share the `machine-aesgcm-v1`
+envelope format (`EnvelopeKind::Legacy`), excluding single-keypair secrets and TOTP seeds
+from Standard-tier reveal stays enforced at Avibe's database metadata boundary
+(`protection == "standard"`, `kind == "static"`, `field_type != "totp"`), matching the
+existing boundary for `avault deliver run`.
+
+**Exact HPKE AAD slot layout (`avault:blind-box:aad:v1`):**
+- Slot 1 (`purpose`): `"standard-reveal"`
+- Slot 2 (`name`): exact record name (e.g. `"PROXY_LOGIN.password"`)
+- Slot 3 (`wrap_scheme`): `"machine-aesgcm-v1"`
+- Slot 4 (`wrap_version`): single byte `0x01`
+- Slot 5 (`grant_id` slot): `request_id` (UTF-8)
+- Slots 6–10 (reserved, `sign_scheme`, `digest`, `approval_nonce`, `approval_expires_at_unix`): empty (`0x00000000`)
+- Slot 11 (`operation_hash`): `SHA-256(field("standard-reveal") || field(request_id) || field(name) || field(recipient_public_key_32_bytes))`
+
+This exact AAD encoding, `operation_hash`, and known-answer HPKE box are pinned in
+`tests/vectors/rebox_standard_reveal.json`.
 
 ```json
 {

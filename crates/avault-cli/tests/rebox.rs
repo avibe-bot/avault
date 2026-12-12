@@ -1,9 +1,14 @@
 //! End-to-end CLI integration tests for `avault rebox`.
 
-use avault_core::{generate_blind_box_keypair, BlindBox, BlindBoxContext, KEY_BYTES};
+use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+use avault_core::{
+    generate_blind_box_keypair, BlindBox, BlindBoxContext, KEY_BYTES, WRAP_META_VERSION,
+    WRAP_SCHEME,
+};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::{
+    fs,
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
@@ -53,7 +58,7 @@ fn rebox_cli_round_trip_and_never_creates_master_key_or_emits_plaintext() {
     .unwrap();
     let missing_out = run(&empty_home, &["rebox"], &missing_req);
     assert_eq!(missing_out.status.code(), Some(70));
-    assert!(!empty_home.join("master.key").exists());
+    assert!(!empty_home.join("machine.key").exists());
 
     // Happy path: multi-field rebox returns only ciphertext boxes that only the viewer can open.
     let req = serde_json::to_vec(&json!({
@@ -124,4 +129,84 @@ fn rebox_cli_round_trip_and_never_creates_master_key_or_emits_plaintext() {
     .unwrap();
     let sys_rebox = run(&home, &["rebox"], &sys_req);
     assert_eq!(sys_rebox.status.code(), Some(70));
+    assert!(sys_rebox.stdout.is_empty());
+
+    // P0 empty-AAD envelope after a valid item must fail atomically with empty stdout.
+    let master_raw = fs::read(home.join("machine.key")).unwrap();
+    let master_key: [u8; KEY_BYTES] = master_raw.try_into().unwrap();
+    let dek = [0x77u8; KEY_BYTES];
+    let dek_nonce = [0x11u8; 12];
+    let val_nonce = [0x22u8; 12];
+    let wrapped_dek = Aes256Gcm::new((&master_key).into())
+        .encrypt(Nonce::from_slice(&dek_nonce), dek.as_slice())
+        .unwrap();
+    let p0_ciphertext = Aes256Gcm::new((&dek).into())
+        .encrypt(
+            Nonce::from_slice(&val_nonce),
+            b"p0-unauthenticated-value".as_slice(),
+        )
+        .unwrap();
+    let p0_wrap_meta = serde_json::to_string(&json!({
+        "v": WRAP_META_VERSION,
+        "scheme": WRAP_SCHEME,
+        "wrapped_dek": base64::engine::general_purpose::STANDARD.encode(&wrapped_dek),
+        "dek_nonce": base64::engine::general_purpose::STANDARD.encode(dek_nonce),
+    }))
+    .unwrap();
+    let p0_env = json!({
+        "ciphertext": base64::engine::general_purpose::STANDARD.encode(&p0_ciphertext),
+        "nonce": base64::engine::general_purpose::STANDARD.encode(val_nonce),
+        "wrap_meta": p0_wrap_meta,
+    });
+    let p0_batch_req = serde_json::to_vec(&json!({
+        "request_id": "vop_cli_p0_batch",
+        "recipient_public_key": viewer.public_key_b64(),
+        "items": [
+            { "name": "PHONE_PROXY.username", "envelope": env_user },
+            { "name": "WRONG_OR_P0_NAME", "envelope": p0_env },
+        ],
+    }))
+    .unwrap();
+    let p0_batch_out = run(&home, &["rebox"], &p0_batch_req);
+    assert_eq!(p0_batch_out.status.code(), Some(70));
+    assert!(p0_batch_out.stdout.is_empty());
+
+    // Conflicting envelope domain and Protected wrap_meta rejected with empty stdout.
+    let mut conflicting_env = env_pass.clone();
+    conflicting_env["domain"] = json!("system");
+    let conflicting_req = serde_json::to_vec(&json!({
+        "request_id": "vop_cli_conflicting_domain",
+        "recipient_public_key": viewer.public_key_b64(),
+        "items": [{ "name": "PHONE_PROXY.password", "envelope": conflicting_env }],
+    }))
+    .unwrap();
+    let conflicting_out = run(&home, &["rebox"], &conflicting_req);
+    assert_eq!(conflicting_out.status.code(), Some(70));
+    assert!(conflicting_out.stdout.is_empty());
+
+    // Malformed JSON containing a sentinel value must NOT echo the sentinel on stdout or stderr.
+    let sentinel = "SENTINEL_NEVER_ECHO_98765";
+    let bad_outer_req = serde_json::to_vec(&json!({
+        "request_id": "vop_cli_sentinel_outer",
+        "recipient_public_key": viewer.public_key_b64(),
+        "items": [{ "name": "PHONE_PROXY.password", "envelope": sentinel }],
+    }))
+    .unwrap();
+    let bad_outer_out = run(&home, &["rebox"], &bad_outer_req);
+    assert_eq!(bad_outer_out.status.code(), Some(70));
+    assert!(bad_outer_out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&bad_outer_out.stderr).contains(sentinel));
+
+    let mut bad_meta_env = env_pass;
+    bad_meta_env["wrap_meta"] = json!(format!("\"{sentinel}\""));
+    let bad_meta_req = serde_json::to_vec(&json!({
+        "request_id": "vop_cli_sentinel_meta",
+        "recipient_public_key": viewer.public_key_b64(),
+        "items": [{ "name": "PHONE_PROXY.password", "envelope": bad_meta_env }],
+    }))
+    .unwrap();
+    let bad_meta_out = run(&home, &["rebox"], &bad_meta_req);
+    assert_eq!(bad_meta_out.status.code(), Some(70));
+    assert!(bad_meta_out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&bad_meta_out.stderr).contains(sentinel));
 }

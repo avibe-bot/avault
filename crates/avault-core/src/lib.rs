@@ -281,6 +281,52 @@ pub fn open_hd_seed(
     Ok(value)
 }
 
+/// Strictly validate that `wrap_meta` JSON is a v1 Standard machine-key envelope
+/// with no unknown fields, no `record_meta` (Protected marker), and no conflicting scheme.
+pub fn validate_standard_wrap_meta(wrap_meta_json: &str) -> anyhow::Result<()> {
+    parse_strict_standard_wrap_meta(wrap_meta_json)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictStandardWrapMeta {
+    v: u8,
+    scheme: String,
+    wrapped_dek: String,
+    dek_nonce: String,
+}
+
+fn parse_strict_standard_wrap_meta(wrap_meta_json: &str) -> anyhow::Result<StrictStandardWrapMeta> {
+    let meta: StrictStandardWrapMeta =
+        serde_json::from_str(wrap_meta_json).map_err(|_| anyhow!("wrap_meta is not valid JSON"))?;
+    if meta.scheme != WRAP_SCHEME {
+        bail!("unsupported wrap scheme");
+    }
+    if meta.v != WRAP_META_VERSION {
+        bail!("unsupported wrap_meta version");
+    }
+    Ok(meta)
+}
+
+/// Open a Standard-tier envelope with strict name-authenticated AAD only.
+///
+/// Unlike [`open`], this refuses P0 empty-AAD fallback envelopes and rejects
+/// `wrap_meta` with unknown fields, `record_meta`, or non-Standard schemes.
+pub fn open_strict_name(
+    master_key: &[u8; KEY_BYTES],
+    name: &str,
+    sealed: &Sealed,
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let meta = parse_strict_standard_wrap_meta(&sealed.wrap_meta)?;
+    let dek = unwrap_dek_with_aad(master_key, &meta.dek_nonce, &meta.wrapped_dek, &[])?;
+    let value_nonce = decode_nonce(&sealed.nonce, "nonce")?;
+    let ciphertext = unb64(&sealed.ciphertext, "ciphertext")?;
+    decrypt_with_key(slice_to_key(&dek)?, &value_nonce, &ciphertext, &aad(name))
+        .map(Zeroizing::new)
+        .context("value decrypt failed")
+}
+
 /// Reverse [`seal`]. Returns plaintext in a zeroizing buffer; the caller must
 /// deliver it (child env / file / HTTP) and never return it to Python.
 ///
