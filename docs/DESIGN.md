@@ -1207,7 +1207,10 @@ envelopes. Because legacy Standard static secrets, Standard single-keypair (`ed2
 envelope format (`EnvelopeKind::Legacy`), excluding single-keypair secrets and TOTP seeds
 from Standard-tier reveal stays enforced at Avibe's database metadata boundary
 (`protection == "standard"`, `kind == "static"`, `field_type != "totp"`), matching the
-existing boundary for `avault deliver run`.
+existing boundary for `avault deliver run`. `rebox` is called only by Avibe's
+standard-reveal endpoint after a verified Passkey assertion; no `vibe` CLI verb, Skill, or
+Agent tool exposes it; at the helper's own level it adds nothing a same-user process could
+not already do through `deliver run`.
 
 **Exact HPKE AAD slot layout (`avault:blind-box:aad:v1`):**
 - Slot 1 (`purpose`): `"standard-reveal"`
