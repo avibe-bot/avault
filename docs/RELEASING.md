@@ -193,10 +193,15 @@ exactly the TeamIdentifier and DR checks.
 
 Avibe pins a compatible `avault` version, selects the matching manifest target
 for the host platform, downloads the asset named by `manifest.json`, verifies
-the SHA-256 digest, unpacks the `avault` executable, and makes it available on
-`PATH` or through `agents.avault.cli_path`.
+the SHA-256 digest, unpacks the `avault` executable, and verifies the unpacked
+binary's exact SHA-256 and byte size against
+`avibe/core/data/avault_verified_binaries.json` before staging and executing it.
 
-This is the release-side contract for the Avibe `install_avault()` TODO:
-replace the placeholder installer with manifest fetch, target resolution,
-checksum verification, unpack, and dependency status reporting as described in
-`docs/DESIGN.md` Section 12 and Appendix C.
+- **Pinning a new release in Avibe:** bump `AVAULT_VERSION` in Avibe only
+  together with all six published target entries (unpacked binary SHA-256 and
+  byte size) in `core/data/avault_verified_binaries.json`; Avibe's
+  `tests/test_avault_verification.py` enforces that the pinned version is
+  present in the table for every target.
+- **Testing an unreleased helper locally:** add the local binary's SHA-256 and
+  byte size to `core/data/avault_verified_binaries.json` in your own Avibe
+  worktree. There is no runtime verification bypass, on purpose.
