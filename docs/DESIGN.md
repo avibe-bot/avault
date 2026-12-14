@@ -1236,6 +1236,16 @@ This exact AAD encoding, `operation_hash`, and known-answer HPKE box are pinned 
 }
 ```
 
+Response:
+
+```json
+{
+  "items": [
+    { "name": "PROXY_LOGIN.password", "blind_box": { "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "...", "ct": "..." } }
+  ]
+}
+```
+
 ### Standard-to-Protected signing key & HD wallet re-boxing (`avault rebox-key`)
 
 One-shot `avault rebox-key` transfers a single Standard-tier signing key (`keypair-secp256k1`
@@ -1293,13 +1303,30 @@ exists for two specific engineering reasons:
 Known-answer vectors for all three modes are pinned in
 `tests/vectors/rebox_standard_upgrade_key.json`.
 
+Request (`keypair-secp256k1` / `keypair-ed25519` supply `expected_public_key`; `hd-seed` supplies `expected_account0`):
+
+```json
+{
+  "request_id": "vop_01...",
+  "recipient_public_key": "<32-byte X25519 pubkey, base64>",
+  "mode": "hd-seed",
+  "name": "MAIN_WALLET",
+  "envelope": { "ciphertext": "...", "nonce": "...", "wrap_meta": "..." },
+  "expected_account0": {
+    "evm": "<66-hex compressed secp256k1>",
+    "bitcoin": "<66-hex compressed secp256k1 untweaked BIP86 internal key>",
+    "solana": "<64-hex ed25519>"
+  }
+}
+```
+
 Response:
 
 ```json
 {
-  "items": [
-    { "name": "PROXY_LOGIN.password", "blind_box": { "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "...", "ct": "..." } }
-  ]
+  "name": "MAIN_WALLET",
+  "mode": "hd-seed",
+  "blind_box": { "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "...", "ct": "..." }
 }
 ```
 
