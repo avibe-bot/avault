@@ -117,6 +117,7 @@ USAGE:
     avault sign < sign-request.json
     avault totp < totp-request.json
     avault rebox < rebox-request.json
+    avault rebox-key < rebox-key-request.json
     avault verify < verify-request.json
     avault agent [--store auto|keychain|tpm|file|file-passphrase] [--unlock] [--socket PATH] [--idle-timeout-secs SECS]
     avault version
@@ -202,6 +203,7 @@ fn run(args: Vec<OsString>) -> anyhow::Result<u8> {
         "sign" => sign_cmd(&args[1..], &config, &mut stdin),
         "totp" => totp_cmd(&args[1..], &config, &mut stdin),
         "rebox" => rebox_cmd(&args[1..], &config, &mut stdin),
+        "rebox-key" => rebox_key_cmd(&args[1..], &config, &mut stdin),
         // Keyless: `verify` is not given the store selection, so it cannot reach a store.
         "verify" => verify_cmd(&args[1..], &mut stdin),
         "agent" => agent_cmd(&args[1..], &config, &mut stdin),
@@ -1681,6 +1683,354 @@ fn rebox_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> an
     drop(unlock);
     let output = output?;
     serde_json::to_writer(io::stdout(), &output).context("failed to write rebox output")?;
+    println!();
+    Ok(0)
+}
+
+#[derive(Debug)]
+struct ExpectedAccount0Input {
+    evm: String,
+    bitcoin: String,
+    solana: String,
+}
+
+impl<'de> Deserialize<'de> for ExpectedAccount0Input {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ExpectedAccount0Input;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an expected_account0 JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut evm = None;
+                let mut bitcoin = None;
+                let mut solana = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "evm" => {
+                            if evm.is_some() {
+                                return Err(serde::de::Error::duplicate_field("evm"));
+                            }
+                            evm = Some(map.next_value()?);
+                        }
+                        "bitcoin" => {
+                            if bitcoin.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bitcoin"));
+                            }
+                            bitcoin = Some(map.next_value()?);
+                        }
+                        "solana" => {
+                            if solana.is_some() {
+                                return Err(serde::de::Error::duplicate_field("solana"));
+                            }
+                            solana = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(serde::de::Error::custom("unknown expected_account0 field"))
+                        }
+                    }
+                }
+                Ok(ExpectedAccount0Input {
+                    evm: evm.ok_or_else(|| serde::de::Error::missing_field("evm"))?,
+                    bitcoin: bitcoin.ok_or_else(|| serde::de::Error::missing_field("bitcoin"))?,
+                    solana: solana.ok_or_else(|| serde::de::Error::missing_field("solana"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+#[derive(Debug)]
+struct ReboxKeyRequest {
+    request_id: String,
+    recipient_public_key: String,
+    mode: String,
+    name: String,
+    envelope: ReboxSealedInput,
+    expected_public_key: Option<String>,
+    expected_account0: Option<ExpectedAccount0Input>,
+}
+
+impl<'de> Deserialize<'de> for ReboxKeyRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReboxKeyRequest;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a rebox-key request JSON object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut request_id = None;
+                let mut recipient_public_key = None;
+                let mut mode = None;
+                let mut name = None;
+                let mut envelope = None;
+                let mut expected_public_key = None;
+                let mut expected_account0 = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "request_id" => {
+                            if request_id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("request_id"));
+                            }
+                            request_id = Some(map.next_value()?);
+                        }
+                        "recipient_public_key" => {
+                            if recipient_public_key.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "recipient_public_key",
+                                ));
+                            }
+                            recipient_public_key = Some(map.next_value()?);
+                        }
+                        "mode" => {
+                            if mode.is_some() {
+                                return Err(serde::de::Error::duplicate_field("mode"));
+                            }
+                            mode = Some(map.next_value()?);
+                        }
+                        "name" => {
+                            if name.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        "envelope" => {
+                            if envelope.is_some() {
+                                return Err(serde::de::Error::duplicate_field("envelope"));
+                            }
+                            envelope = Some(map.next_value()?);
+                        }
+                        "expected_public_key" => {
+                            if expected_public_key.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "expected_public_key",
+                                ));
+                            }
+                            expected_public_key = Some(map.next_value()?);
+                        }
+                        "expected_account0" => {
+                            if expected_account0.is_some() {
+                                return Err(serde::de::Error::duplicate_field("expected_account0"));
+                            }
+                            expected_account0 = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(serde::de::Error::custom("unknown rebox-key request field"))
+                        }
+                    }
+                }
+                Ok(ReboxKeyRequest {
+                    request_id: request_id
+                        .ok_or_else(|| serde::de::Error::missing_field("request_id"))?,
+                    recipient_public_key: recipient_public_key
+                        .ok_or_else(|| serde::de::Error::missing_field("recipient_public_key"))?,
+                    mode: mode.ok_or_else(|| serde::de::Error::missing_field("mode"))?,
+                    name: name.ok_or_else(|| serde::de::Error::missing_field("name"))?,
+                    envelope: envelope
+                        .ok_or_else(|| serde::de::Error::missing_field("envelope"))?,
+                    expected_public_key,
+                    expected_account0,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ReboxKeyOutput {
+    name: String,
+    mode: String,
+    blind_box: BlindBox,
+}
+
+enum ValidatedReboxKeyTarget {
+    KeypairSecp256k1([u8; 33]),
+    KeypairEd25519([u8; avault_core::ED25519_PUBLIC_KEY_BYTES]),
+    HdSeed {
+        evm: [u8; 33],
+        bitcoin: [u8; 33],
+        solana: [u8; avault_core::ED25519_PUBLIC_KEY_BYTES],
+    },
+}
+
+fn decode_exact_lower_hex<const N: usize>(value: &str, label: &str) -> anyhow::Result<[u8; N]> {
+    if value.len() != N * 2
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        bail!("{label} must be {} lowercase hex characters", N * 2);
+    }
+    let decoded = hex::decode(value).map_err(|_| anyhow!("invalid hex in {label}"))?;
+    decoded
+        .try_into()
+        .map_err(|_| anyhow!("invalid byte length for {label}"))
+}
+
+fn validate_rebox_key_name(name: &str) -> anyhow::Result<()> {
+    if name.starts_with("sys.") {
+        bail!("rebox-key does not accept runtime system credentials");
+    }
+    if name.contains('.') {
+        bail!("rebox-key requires a top-level signing key name without field suffix");
+    }
+    let valid = !name.is_empty()
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        bail!("invalid signing key name in rebox-key request");
+    }
+    Ok(())
+}
+
+fn validate_rebox_key_request(
+    request: &ReboxKeyRequest,
+) -> anyhow::Result<ValidatedReboxKeyTarget> {
+    validate_rebox_request_id(&request.request_id)?;
+    avault_core::parse_blind_box_public_key(&request.recipient_public_key)?;
+    validate_rebox_key_name(&request.name)?;
+    match request.mode.as_str() {
+        "keypair-secp256k1" => {
+            if request.expected_account0.is_some() {
+                bail!("keypair-secp256k1 does not accept expected_account0");
+            }
+            let expected_hex = request
+                .expected_public_key
+                .as_deref()
+                .ok_or_else(|| anyhow!("keypair-secp256k1 requires expected_public_key"))?;
+            let raw = decode_exact_lower_hex::<33>(expected_hex, "expected_public_key")?;
+            let pk = avault_core::validate_secp256k1_compressed_public_key(&raw)?;
+            avault_core::validate_standard_wrap_meta(&request.envelope.wrap_meta)?;
+            Ok(ValidatedReboxKeyTarget::KeypairSecp256k1(pk))
+        }
+        "keypair-ed25519" => {
+            if request.expected_account0.is_some() {
+                bail!("keypair-ed25519 does not accept expected_account0");
+            }
+            let expected_hex = request
+                .expected_public_key
+                .as_deref()
+                .ok_or_else(|| anyhow!("keypair-ed25519 requires expected_public_key"))?;
+            let pk = decode_exact_lower_hex::<{ avault_core::ED25519_PUBLIC_KEY_BYTES }>(
+                expected_hex,
+                "expected_public_key",
+            )?;
+            avault_core::validate_standard_wrap_meta(&request.envelope.wrap_meta)?;
+            Ok(ValidatedReboxKeyTarget::KeypairEd25519(pk))
+        }
+        "hd-seed" => {
+            if request.expected_public_key.is_some() {
+                bail!("hd-seed does not accept expected_public_key");
+            }
+            let acct0 = request
+                .expected_account0
+                .as_ref()
+                .ok_or_else(|| anyhow!("hd-seed requires expected_account0"))?;
+            let evm_raw = decode_exact_lower_hex::<33>(&acct0.evm, "expected_account0.evm")?;
+            let evm = avault_core::validate_secp256k1_compressed_public_key(&evm_raw)?;
+            let btc_raw =
+                decode_exact_lower_hex::<33>(&acct0.bitcoin, "expected_account0.bitcoin")?;
+            let bitcoin = avault_core::validate_secp256k1_compressed_public_key(&btc_raw)?;
+            let solana = decode_exact_lower_hex::<{ avault_core::ED25519_PUBLIC_KEY_BYTES }>(
+                &acct0.solana,
+                "expected_account0.solana",
+            )?;
+            avault_core::validate_hd_seed_wrap_meta(&request.envelope.wrap_meta)?;
+            Ok(ValidatedReboxKeyTarget::HdSeed {
+                evm,
+                bitcoin,
+                solana,
+            })
+        }
+        _ => bail!("unsupported rebox-key mode"),
+    }
+}
+
+fn rebox_key_with_master(
+    master_key: &[u8; avault_core::KEY_BYTES],
+    request: &ReboxKeyRequest,
+) -> anyhow::Result<ReboxKeyOutput> {
+    let target = validate_rebox_key_request(request)?;
+    let sealed = request.envelope.to_sealed();
+    let blind_box = match target {
+        ValidatedReboxKeyTarget::KeypairSecp256k1(pk) => {
+            avault_core::rebox_standard_keypair_secp256k1(
+                master_key,
+                &request.request_id,
+                &request.name,
+                &sealed,
+                &pk,
+                &request.recipient_public_key,
+            )?
+        }
+        ValidatedReboxKeyTarget::KeypairEd25519(pk) => avault_core::rebox_standard_keypair_ed25519(
+            master_key,
+            &request.request_id,
+            &request.name,
+            &sealed,
+            &pk,
+            &request.recipient_public_key,
+        )?,
+        ValidatedReboxKeyTarget::HdSeed {
+            evm,
+            bitcoin,
+            solana,
+        } => avault_core::rebox_standard_hd_seed(
+            master_key,
+            &request.request_id,
+            &request.name,
+            &sealed,
+            &evm,
+            &bitcoin,
+            &solana,
+            &request.recipient_public_key,
+        )?,
+    };
+    Ok(ReboxKeyOutput {
+        name: request.name.clone(),
+        mode: request.mode.clone(),
+        blind_box,
+    })
+}
+
+fn rebox_key_cmd(
+    args: &[OsString],
+    config: &CliConfig,
+    input: &mut impl Read,
+) -> anyhow::Result<u8> {
+    if !args.is_empty() {
+        bail!("rebox-key reads its JSON request from stdin and takes no options");
+    }
+    let unlock = read_store_unlock(config, input)?;
+    let raw = read_json_input(input, "failed to read rebox-key JSON from stdin")?;
+    let request: ReboxKeyRequest =
+        serde_json::from_slice(raw.as_slice()).map_err(|_| anyhow!("rebox-key JSON is invalid"))?;
+    validate_rebox_key_request(&request)?;
+    let master = load_existing_master_from_unlock(&unlock)?;
+    let output = rebox_key_with_master(master.as_bytes(), &request);
+    drop(master);
+    drop(unlock);
+    let output = output?;
+    serde_json::to_writer(io::stdout(), &output).context("failed to write rebox-key output")?;
     println!();
     Ok(0)
 }

@@ -1,4 +1,9 @@
-use crate::{b64, unb64, KEY_BYTES, NONCE_BYTES, WRAP_META_VERSION, WRAP_SCHEME};
+use crate::{
+    b64, derive_hd_account, ed25519_public_key, open_hd_seed_strict, open_strict_name,
+    secp256k1_public_key, unb64, validate_secp256k1_compressed_public_key, Sealed,
+    ED25519_PUBLIC_KEY_BYTES, ED25519_SEED_BYTES, KEY_BYTES, NONCE_BYTES, WRAP_META_VERSION,
+    WRAP_SCHEME,
+};
 use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce};
 use anyhow::bail;
 use hkdf::Hkdf;
@@ -9,6 +14,7 @@ use hpke::{
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 type HpkeKem = X25519HkdfSha256;
@@ -29,6 +35,10 @@ const BLIND_BOX_PURPOSE_AGENT_DELIVER: &str = "agent-deliver";
 const BLIND_BOX_PURPOSE_AGENT_SIGN: &str = "agent-sign";
 /// Domain-separated blind-box purpose for Standard-tier owner reveal (`avault rebox`).
 pub const BLIND_BOX_PURPOSE_STANDARD_REVEAL: &str = "standard-reveal";
+/// Domain-separated blind-box purpose for Standard-to-Protected local signing key conversion (`avault rebox-key`).
+pub const BLIND_BOX_PURPOSE_STANDARD_UPGRADE_KEYPAIR: &str = "standard-upgrade-keypair";
+/// Domain-separated blind-box purpose for Standard-to-Protected HD wallet conversion (`avault rebox-key`).
+pub const BLIND_BOX_PURPOSE_STANDARD_UPGRADE_HD_SEED: &str = "standard-upgrade-hd-seed";
 
 const HPKE_VERSION_LABEL: &[u8] = b"HPKE-v1";
 /// RFC 9180 §4.1 suite_id for DHKEM(X25519, HKDF-SHA256) (KEM ID 0x0020).
@@ -110,6 +120,57 @@ impl BlindBoxContext {
         ]);
         Self::new(BLIND_BOX_PURPOSE_STANDARD_REVEAL, name)
             .with_grant_id(request_id)
+            .with_operation_hash(op_hash)
+    }
+
+    /// Context for Standard-to-Protected local signing key re-boxing (`avault rebox-key`),
+    /// domain-separated from `standard-reveal` and binding the curve, verified expected public
+    /// key bytes, request id, record name, and recipient's ephemeral X25519 public key.
+    pub fn standard_upgrade_keypair(
+        request_id: &str,
+        name: &str,
+        curve: &str,
+        expected_public_key: &[u8],
+        recipient_public_key: &[u8; KEY_BYTES],
+    ) -> Self {
+        let op_hash = Self::operation_hash(&[
+            BLIND_BOX_PURPOSE_STANDARD_UPGRADE_KEYPAIR.as_bytes(),
+            request_id.as_bytes(),
+            name.as_bytes(),
+            curve.as_bytes(),
+            expected_public_key,
+            recipient_public_key.as_slice(),
+        ]);
+        Self::new(BLIND_BOX_PURPOSE_STANDARD_UPGRADE_KEYPAIR, name)
+            .with_grant_id(request_id)
+            .with_scheme(curve)
+            .with_operation_hash(op_hash)
+    }
+
+    /// Context for Standard-to-Protected HD seed wallet re-boxing (`avault rebox-key`),
+    /// domain-separated from `standard-reveal` and binding the verified Account 0 public keys
+    /// (EVM, Bitcoin BIP86 internal, Solana), request id, record name, and recipient X25519 key.
+    pub fn standard_upgrade_hd_seed(
+        request_id: &str,
+        name: &str,
+        expected_account0_evm: &[u8; 33],
+        expected_account0_bitcoin: &[u8; 33],
+        expected_account0_solana: &[u8; 32],
+        recipient_public_key: &[u8; KEY_BYTES],
+    ) -> Self {
+        let op_hash = Self::operation_hash(&[
+            BLIND_BOX_PURPOSE_STANDARD_UPGRADE_HD_SEED.as_bytes(),
+            request_id.as_bytes(),
+            name.as_bytes(),
+            b"hd-seed",
+            expected_account0_evm.as_slice(),
+            expected_account0_bitcoin.as_slice(),
+            expected_account0_solana.as_slice(),
+            recipient_public_key.as_slice(),
+        ]);
+        Self::new(BLIND_BOX_PURPOSE_STANDARD_UPGRADE_HD_SEED, name)
+            .with_grant_id(request_id)
+            .with_scheme("hd-seed")
             .with_operation_hash(op_hash)
     }
 
@@ -460,6 +521,109 @@ pub fn seal_blind_box(
     let raw = parse_blind_box_public_key(recipient_public_key_b64)?;
     let ephemeral_secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
     seal_blind_box_with_ephemeral(&raw, ephemeral_secret, plaintext, context)
+}
+
+/// Re-box a Standard-tier local secp256k1 signing key (`WRAP_SCHEME`, exact 32-byte scalar)
+/// into a domain-separated `standard-upgrade-keypair` HPKE blind box after verifying its
+/// derived compressed public key matches `expected_public_key` in constant time.
+pub fn rebox_standard_keypair_secp256k1(
+    master_key: &[u8; KEY_BYTES],
+    request_id: &str,
+    name: &str,
+    sealed: &Sealed,
+    expected_public_key: &[u8; 33],
+    recipient_public_key_b64: &str,
+) -> anyhow::Result<BlindBox> {
+    let expected_pk = validate_secp256k1_compressed_public_key(expected_public_key)?;
+    let recipient_pk = parse_blind_box_public_key(recipient_public_key_b64)?;
+    let opened = open_strict_name(master_key, name, sealed)?;
+    if opened.len() != KEY_BYTES {
+        bail!("secp256k1 keypair envelope has invalid length");
+    }
+    let mut scalar = Zeroizing::new([0u8; KEY_BYTES]);
+    scalar.copy_from_slice(opened.as_slice());
+    drop(opened);
+    let actual_pk = secp256k1_public_key(&scalar)?;
+    if !bool::from(actual_pk.ct_eq(&expected_pk)) {
+        bail!("secp256k1 public key mismatch");
+    }
+    let context = BlindBoxContext::standard_upgrade_keypair(
+        request_id,
+        name,
+        "secp256k1",
+        &expected_pk,
+        &recipient_pk,
+    );
+    seal_blind_box(recipient_public_key_b64, scalar.as_slice(), &context)
+}
+
+/// Re-box a Standard-tier local Ed25519 signing key (`WRAP_SCHEME`, exact 32-byte seed)
+/// into a domain-separated `standard-upgrade-keypair` HPKE blind box after verifying its
+/// derived 32-byte public key matches `expected_public_key` in constant time.
+pub fn rebox_standard_keypair_ed25519(
+    master_key: &[u8; KEY_BYTES],
+    request_id: &str,
+    name: &str,
+    sealed: &Sealed,
+    expected_public_key: &[u8; ED25519_PUBLIC_KEY_BYTES],
+    recipient_public_key_b64: &str,
+) -> anyhow::Result<BlindBox> {
+    let recipient_pk = parse_blind_box_public_key(recipient_public_key_b64)?;
+    let opened = open_strict_name(master_key, name, sealed)?;
+    if opened.len() != ED25519_SEED_BYTES {
+        bail!("ed25519 keypair envelope has invalid length");
+    }
+    let mut seed = Zeroizing::new([0u8; ED25519_SEED_BYTES]);
+    seed.copy_from_slice(opened.as_slice());
+    drop(opened);
+    let actual_pk = ed25519_public_key(&seed);
+    if !bool::from(actual_pk.ct_eq(expected_public_key)) {
+        bail!("ed25519 public key mismatch");
+    }
+    let context = BlindBoxContext::standard_upgrade_keypair(
+        request_id,
+        name,
+        "ed25519",
+        expected_public_key,
+        &recipient_pk,
+    );
+    seal_blind_box(recipient_public_key_b64, seed.as_slice(), &context)
+}
+
+/// Re-box a Standard-tier 64-byte HD seed (`HD_SEED_WRAP_SCHEME`) into a domain-separated
+/// `standard-upgrade-hd-seed` HPKE blind box after deriving Account 0 (`evm`, `bitcoin`
+/// untweaked BIP86 internal key, `solana`) and verifying all three match in constant time.
+#[allow(clippy::too_many_arguments)]
+pub fn rebox_standard_hd_seed(
+    master_key: &[u8; KEY_BYTES],
+    request_id: &str,
+    name: &str,
+    sealed: &Sealed,
+    expected_account0_evm: &[u8; 33],
+    expected_account0_bitcoin: &[u8; 33],
+    expected_account0_solana: &[u8; ED25519_PUBLIC_KEY_BYTES],
+    recipient_public_key_b64: &str,
+) -> anyhow::Result<BlindBox> {
+    let exp_evm = validate_secp256k1_compressed_public_key(expected_account0_evm)?;
+    let exp_btc = validate_secp256k1_compressed_public_key(expected_account0_bitcoin)?;
+    let recipient_pk = parse_blind_box_public_key(recipient_public_key_b64)?;
+    let seed = open_hd_seed_strict(master_key, name, sealed)?;
+    let account0 = derive_hd_account(&seed, 0)?;
+    let matches = account0.evm.ct_eq(&exp_evm)
+        & account0.bitcoin.ct_eq(&exp_btc)
+        & account0.solana.ct_eq(expected_account0_solana);
+    if !bool::from(matches) {
+        bail!("HD wallet account-0 public keys mismatch");
+    }
+    let context = BlindBoxContext::standard_upgrade_hd_seed(
+        request_id,
+        name,
+        &exp_evm,
+        &exp_btc,
+        expected_account0_solana,
+        &recipient_pk,
+    );
+    seal_blind_box(recipient_public_key_b64, seed.as_slice(), &context)
 }
 
 #[cfg(test)]
@@ -921,5 +1085,299 @@ mod tests {
         let hpke_sk = HpkePrivateKey::from_bytes(&recipient_sk_bytes).unwrap();
         let opened = open_blind_box_with_private_key(&hpke_sk, &expected_box, &context).unwrap();
         assert_eq!(opened.as_slice(), plaintext.as_slice());
+    }
+
+    #[test]
+    fn standard_upgrade_key_known_answer_vectors_match_published_fixture() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/vectors/rebox_standard_upgrade_key.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["scheme"], BLIND_BOX_SCHEME);
+        assert_eq!(
+            vector["hpke_info_utf8"],
+            std::str::from_utf8(BLIND_BOX_HPKE_INFO).unwrap()
+        );
+        assert_eq!(vector["aad_domain_utf8"], "avault:blind-box:aad:v1");
+        let recipient_sk_bytes: [u8; KEY_BYTES] =
+            hex::decode(vector["recipient_private_key_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let recipient_pk_bytes: [u8; KEY_BYTES] =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(recipient_sk_bytes))
+                .to_bytes();
+        assert_eq!(
+            b64(&recipient_pk_bytes),
+            vector["recipient_public_key"].as_str().unwrap()
+        );
+        let ephemeral_sk_bytes: [u8; KEY_BYTES] =
+            hex::decode(vector["ephemeral_private_key_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let hpke_sk = HpkePrivateKey::from_bytes(&recipient_sk_bytes).unwrap();
+
+        let cases = vector["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 3);
+        for case in cases {
+            let mode = case["mode"].as_str().unwrap();
+            let ctx_json = &case["context"];
+            let request_id = ctx_json["request_id"].as_str().unwrap();
+            let name = ctx_json["name"].as_str().unwrap();
+            let plaintext = hex::decode(case["plaintext_hex"].as_str().unwrap()).unwrap();
+
+            let context = match mode {
+                "keypair-secp256k1" => {
+                    let pk: [u8; 33] =
+                        hex::decode(ctx_json["expected_public_key_hex"].as_str().unwrap())
+                            .unwrap()
+                            .try_into()
+                            .unwrap();
+                    let scalar: [u8; KEY_BYTES] = plaintext.as_slice().try_into().unwrap();
+                    assert_eq!(secp256k1_public_key(&scalar).unwrap(), pk);
+                    BlindBoxContext::standard_upgrade_keypair(
+                        request_id,
+                        name,
+                        "secp256k1",
+                        &pk,
+                        &recipient_pk_bytes,
+                    )
+                }
+                "keypair-ed25519" => {
+                    let pk: [u8; ED25519_PUBLIC_KEY_BYTES] =
+                        hex::decode(ctx_json["expected_public_key_hex"].as_str().unwrap())
+                            .unwrap()
+                            .try_into()
+                            .unwrap();
+                    let seed: [u8; ED25519_SEED_BYTES] = plaintext.as_slice().try_into().unwrap();
+                    assert_eq!(ed25519_public_key(&seed), pk);
+                    BlindBoxContext::standard_upgrade_keypair(
+                        request_id,
+                        name,
+                        "ed25519",
+                        &pk,
+                        &recipient_pk_bytes,
+                    )
+                }
+                "hd-seed" => {
+                    let acct0 = &ctx_json["expected_account0"];
+                    let evm: [u8; 33] = hex::decode(acct0["evm"].as_str().unwrap())
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+                    let btc: [u8; 33] = hex::decode(acct0["bitcoin"].as_str().unwrap())
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+                    let sol: [u8; ED25519_PUBLIC_KEY_BYTES] =
+                        hex::decode(acct0["solana"].as_str().unwrap())
+                            .unwrap()
+                            .try_into()
+                            .unwrap();
+                    let seed: [u8; crate::BIP39_SEED_BYTES] =
+                        plaintext.as_slice().try_into().unwrap();
+                    let derived = derive_hd_account(&seed, 0).unwrap();
+                    assert_eq!(derived.evm, evm);
+                    assert_eq!(derived.bitcoin, btc);
+                    assert_eq!(derived.solana, sol);
+                    BlindBoxContext::standard_upgrade_hd_seed(
+                        request_id,
+                        name,
+                        &evm,
+                        &btc,
+                        &sol,
+                        &recipient_pk_bytes,
+                    )
+                }
+                other => panic!("unexpected vector mode {other}"),
+            };
+
+            assert_eq!(
+                hex::encode(context.operation_hash.unwrap()),
+                case["operation_hash_hex"].as_str().unwrap(),
+                "operation_hash mismatch for {mode}"
+            );
+            assert_eq!(
+                hex::encode(context.aad_bytes()),
+                case["aad_hex"].as_str().unwrap(),
+                "aad mismatch for {mode}"
+            );
+            let produced = seal_blind_box_with_ephemeral(
+                &recipient_pk_bytes,
+                x25519_dalek::StaticSecret::from(ephemeral_sk_bytes),
+                &plaintext,
+                &context,
+            )
+            .unwrap();
+            let expected_box: BlindBox = serde_json::from_value(case["box"].clone()).unwrap();
+            assert_eq!(produced, expected_box, "box mismatch for {mode}");
+
+            let opened =
+                open_blind_box_with_private_key(&hpke_sk, &expected_box, &context).unwrap();
+            assert_eq!(opened.as_slice(), plaintext.as_slice());
+
+            // Cross-purpose standard-reveal AAD must NEVER open a key-upgrade blind box.
+            let reveal_ctx =
+                BlindBoxContext::standard_reveal(request_id, name, &recipient_pk_bytes);
+            assert!(open_blind_box_with_private_key(&hpke_sk, &expected_box, &reveal_ctx).is_err());
+        }
+    }
+
+    #[test]
+    fn rebox_standard_key_enforces_wrap_scheme_length_pubkey_and_domain_separation() {
+        let master = [0x55u8; KEY_BYTES];
+        let viewer = generate_blind_box_keypair();
+        let viewer_pk: [u8; KEY_BYTES] = viewer.public_key_bytes().try_into().unwrap();
+
+        // 1. secp256k1 happy path + mismatch + wrong length + wrong scheme
+        let (secp_env, secp_pk) =
+            crate::generate_sealed_secp256k1_keypair(&master, "ETH_KEY").unwrap();
+        let secp_box = rebox_standard_keypair_secp256k1(
+            &master,
+            "vop_s1",
+            "ETH_KEY",
+            &secp_env,
+            &secp_pk,
+            &viewer.public_key_b64(),
+        )
+        .unwrap();
+        let secp_ctx = BlindBoxContext::standard_upgrade_keypair(
+            "vop_s1",
+            "ETH_KEY",
+            "secp256k1",
+            &secp_pk,
+            &viewer_pk,
+        );
+        let opened_scalar = viewer.open(&secp_box, &secp_ctx).unwrap();
+        assert_eq!(opened_scalar.len(), KEY_BYTES);
+        assert_eq!(
+            secp256k1_public_key(&opened_scalar.as_slice().try_into().unwrap()).unwrap(),
+            secp_pk
+        );
+        // standard-reveal and ed25519 contexts must fail
+        assert!(viewer
+            .open(
+                &secp_box,
+                &BlindBoxContext::standard_reveal("vop_s1", "ETH_KEY", &viewer_pk)
+            )
+            .is_err());
+        let (_, other_secp_pk) =
+            crate::generate_sealed_secp256k1_keypair(&master, "OTHER").unwrap();
+        assert!(rebox_standard_keypair_secp256k1(
+            &master,
+            "vop_s1",
+            "ETH_KEY",
+            &secp_env,
+            &other_secp_pk,
+            &viewer.public_key_b64(),
+        )
+        .is_err());
+        let short_env = crate::seal(&master, "ETH_KEY", b"not-32-bytes").unwrap();
+        assert!(rebox_standard_keypair_secp256k1(
+            &master,
+            "vop_s1",
+            "ETH_KEY",
+            &short_env,
+            &secp_pk,
+            &viewer.public_key_b64(),
+        )
+        .is_err());
+
+        // 2. ed25519 happy path + mismatch
+        let ed_seed = [0x33u8; ED25519_SEED_BYTES];
+        let ed_pk = ed25519_public_key(&ed_seed);
+        let ed_env = crate::seal(&master, "SOL_KEY", &ed_seed).unwrap();
+        let ed_box = rebox_standard_keypair_ed25519(
+            &master,
+            "vop_e1",
+            "SOL_KEY",
+            &ed_env,
+            &ed_pk,
+            &viewer.public_key_b64(),
+        )
+        .unwrap();
+        let ed_ctx = BlindBoxContext::standard_upgrade_keypair(
+            "vop_e1", "SOL_KEY", "ed25519", &ed_pk, &viewer_pk,
+        );
+        assert_eq!(viewer.open(&ed_box, &ed_ctx).unwrap().as_slice(), &ed_seed);
+        let wrong_ed_pk = ed25519_public_key(&[0x44u8; ED25519_SEED_BYTES]);
+        assert!(rebox_standard_keypair_ed25519(
+            &master,
+            "vop_e1",
+            "SOL_KEY",
+            &ed_env,
+            &wrong_ed_pk,
+            &viewer.public_key_b64(),
+        )
+        .is_err());
+
+        // 3. hd-seed happy path + mismatch + legacy scheme rejection + cross-mode rejection
+        let hd_seed = [0x99u8; crate::BIP39_SEED_BYTES];
+        let hd_env = crate::seal_hd_seed(&master, "HD_WALLET", &hd_seed).unwrap();
+        let acct0 = derive_hd_account(&hd_seed, 0).unwrap();
+        let hd_box = rebox_standard_hd_seed(
+            &master,
+            "vop_h1",
+            "HD_WALLET",
+            &hd_env,
+            &acct0.evm,
+            &acct0.bitcoin,
+            &acct0.solana,
+            &viewer.public_key_b64(),
+        )
+        .unwrap();
+        let hd_ctx = BlindBoxContext::standard_upgrade_hd_seed(
+            "vop_h1",
+            "HD_WALLET",
+            &acct0.evm,
+            &acct0.bitcoin,
+            &acct0.solana,
+            &viewer_pk,
+        );
+        assert_eq!(viewer.open(&hd_box, &hd_ctx).unwrap().as_slice(), &hd_seed);
+        assert!(viewer
+            .open(
+                &hd_box,
+                &BlindBoxContext::standard_reveal("vop_h1", "HD_WALLET", &viewer_pk)
+            )
+            .is_err());
+        // Mismatched solana pubkey fails
+        let mut wrong_sol = acct0.solana;
+        wrong_sol[0] ^= 0xff;
+        assert!(rebox_standard_hd_seed(
+            &master,
+            "vop_h1",
+            "HD_WALLET",
+            &hd_env,
+            &acct0.evm,
+            &acct0.bitcoin,
+            &wrong_sol,
+            &viewer.public_key_b64(),
+        )
+        .is_err());
+        // Legacy WRAP_SCHEME envelope with 64 bytes must be rejected by hd-seed mode
+        let legacy_64 = crate::seal(&master, "HD_WALLET", &hd_seed).unwrap();
+        assert!(rebox_standard_hd_seed(
+            &master,
+            "vop_h1",
+            "HD_WALLET",
+            &legacy_64,
+            &acct0.evm,
+            &acct0.bitcoin,
+            &acct0.solana,
+            &viewer.public_key_b64(),
+        )
+        .is_err());
+        // HD_SEED_WRAP_SCHEME envelope must be rejected by secp256k1/ed25519 modes
+        assert!(rebox_standard_keypair_secp256k1(
+            &master,
+            "vop_h1",
+            "HD_WALLET",
+            &hd_env,
+            &acct0.evm,
+            &viewer.public_key_b64(),
+        )
+        .is_err());
     }
 }

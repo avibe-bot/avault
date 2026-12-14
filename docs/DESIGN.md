@@ -598,6 +598,8 @@ master-derived and therefore not ephemeral. Current `purpose` and
 | agent delivery grant | `agent-deliver` | `grant_id`, `name`, approval, `ttl_secs` | `"agent-deliver"`, name, `ttl_secs_u64_be` |
 | agent signing grant | `agent-sign` | `grant_id`, `name`, `sign_scheme`, `digest`, approval, `ttl_secs` | `"agent-sign"`, scheme, raw 32-byte digest, `ttl_secs_u64_be` |
 | `rebox` | `standard-reveal` | `request_id` (in `grant_id` slot), `name`, `operation_hash` | `"standard-reveal"`, `request_id`, `name`, raw 32-byte `recipient_public_key` |
+| `rebox-key` (local keypair) | `standard-upgrade-keypair` | `request_id` (in `grant_id` slot), `name`, `curve` (in `sign_scheme` slot), `operation_hash` | `"standard-upgrade-keypair"`, `request_id`, `name`, `curve`, raw `expected_public_key` (33B secp256k1 or 32B ed25519), raw 32-byte `recipient_public_key` |
+| `rebox-key` (HD seed) | `standard-upgrade-hd-seed` | `request_id` (in `grant_id` slot), `name`, `"hd-seed"` (in `sign_scheme` slot), `operation_hash` | `"standard-upgrade-hd-seed"`, `request_id`, `name`, `"hd-seed"`, raw 33B `account0.evm`, raw 33B `account0.bitcoin`, raw 32B `account0.solana`, raw 32-byte `recipient_public_key` |
 
 For `keypair-import`, `curve` and `format` occupy the existing `sign_scheme`
 field as the UTF-8 string `ed25519:solana-cli-json` or `ed25519:base58-secret`;
@@ -1241,6 +1243,90 @@ Response:
   "items": [
     { "name": "PROXY_LOGIN.password", "blind_box": { "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "...", "ct": "..." } }
   ]
+}
+```
+
+### Standard-to-Protected signing key & HD wallet re-boxing (`avault rebox-key`)
+
+One-shot `avault rebox-key` transfers a single Standard-tier signing key (`keypair-secp256k1`
+or `keypair-ed25519`, `machine-aesgcm-v1`) or 64-byte HD wallet seed (`hd-seed`,
+`machine-hd-seed-aesgcm-v1`) to an ephemeral browser sandbox X25519 public key during the
+Owner-authorized Standard-to-Protected conversion flow, without returning plaintext key or
+seed bytes to Avibe (Python).
+
+`avault rebox-key` takes no CLI options, reads a single strict map-only JSON request from
+stdin (never creating a master key on read, rejecting `sys.*`, `.`-suffixed field names,
+positional JSON arrays, unknown/duplicate fields, P0 empty-AAD envelopes, and mismatched
+`wrap_meta` schemes), derives the public key(s) inside `avault` from the opened secret
+material, and verifies constant-time equality against caller-supplied `expected_public_key`
+(or `expected_account0.{evm, bitcoin, solana}` for `hd-seed`) **before** HPKE sealing. On
+any mismatch or error, stdout is empty and exit status is non-zero (`70`, or `77` for
+`keychain_authorization_required`). All opened key/seed buffers are wrapped in `Zeroizing`
+and dropped before returning.
+
+**Custody boundary (honest Standard-tier scope):** `avault rebox-key` operates within the
+existing Standard-tier OS-account trust boundary — **it does NOT add a new same-UID
+isolation boundary**. On every master-key backend (`keychain`, `tpm`, `file`), a same-UID
+process already has access to Standard key material via `avault key export` (which exports
+the standard master key without a prompt), direct `machine.key` read on the `file` store,
+and `rebox` / `deliver run` / `inject` on `machine-aesgcm-v1` local keypairs. `rebox-key`
+exists for two specific engineering reasons:
+1. `avault rebox` strictly rejects `machine-hd-seed-aesgcm-v1`, so Standard HD wallets
+   require an explicit verb that opens `HD_SEED_WRAP_SCHEME` strictly.
+2. Separate blind-box purposes (`standard-upgrade-keypair` and `standard-upgrade-hd-seed`)
+   and pre-rebox public-key checks provide **Avibe/browser-layer domain separation** so a
+   `standard-reveal` flow can never decrypt a signing-key blind box and a mis-addressed
+   envelope fails before leaving `avault`.
+
+**Exact HPKE AAD slot layout (`avault:blind-box:aad:v1`):**
+- **Local keypair (`keypair-secp256k1` / `keypair-ed25519`):**
+  - Slot 1 (`purpose`): `"standard-upgrade-keypair"`
+  - Slot 2 (`name`): exact top-level signing key name (e.g. `"ETH_HOT_KEY"`)
+  - Slot 3 (`wrap_scheme`): `"machine-aesgcm-v1"`
+  - Slot 4 (`wrap_version`): single byte `0x01`
+  - Slot 5 (`grant_id` slot): `request_id` (UTF-8)
+  - Slot 6 (`reserved`): empty
+  - Slot 7 (`sign_scheme` slot): `"secp256k1"` or `"ed25519"`
+  - Slots 8–10 (`digest`, `approval_nonce`, `approval_expires_at_unix`): empty
+  - Slot 11 (`operation_hash`): `SHA-256(field("standard-upgrade-keypair") || field(request_id) || field(name) || field(curve) || field(expected_public_key_bytes) || field(recipient_public_key_32_bytes))`
+- **HD wallet (`hd-seed`):**
+  - Slot 1 (`purpose`): `"standard-upgrade-hd-seed"`
+  - Slot 2 (`name`): exact top-level wallet name (e.g. `"MAIN_WALLET"`)
+  - Slot 3 (`wrap_scheme`): `"machine-aesgcm-v1"` (wire-stable v1 AAD layout slot)
+  - Slot 4 (`wrap_version`): single byte `0x01`
+  - Slot 5 (`grant_id` slot): `request_id` (UTF-8)
+  - Slot 6 (`reserved`): empty
+  - Slot 7 (`sign_scheme` slot): `"hd-seed"`
+  - Slots 8–10 (`digest`, `approval_nonce`, `approval_expires_at_unix`): empty
+  - Slot 11 (`operation_hash`): `SHA-256(field("standard-upgrade-hd-seed") || field(request_id) || field(name) || field("hd-seed") || field(account0_evm_33_bytes) || field(account0_bitcoin_33_bytes) || field(account0_solana_32_bytes) || field(recipient_public_key_32_bytes))`
+
+Known-answer vectors for all three modes are pinned in
+`tests/vectors/rebox_standard_upgrade_key.json`.
+
+Request (`keypair-secp256k1` / `keypair-ed25519` supply `expected_public_key`; `hd-seed` supplies `expected_account0`):
+
+```json
+{
+  "request_id": "vop_01...",
+  "recipient_public_key": "<32-byte X25519 pubkey, base64>",
+  "mode": "hd-seed",
+  "name": "MAIN_WALLET",
+  "envelope": { "ciphertext": "...", "nonce": "...", "wrap_meta": "..." },
+  "expected_account0": {
+    "evm": "<66-hex compressed secp256k1>",
+    "bitcoin": "<66-hex compressed secp256k1 untweaked BIP86 internal key>",
+    "solana": "<64-hex ed25519>"
+  }
+}
+```
+
+Response:
+
+```json
+{
+  "name": "MAIN_WALLET",
+  "mode": "hd-seed",
+  "blind_box": { "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "...", "ct": "..." }
 }
 ```
 

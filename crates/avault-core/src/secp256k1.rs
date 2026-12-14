@@ -1,10 +1,39 @@
 //! Standard-tier secp256k1 generation: only ciphertext and a public key leave this path.
 
 use crate::{seal, Sealed, KEY_BYTES};
+use anyhow::{anyhow, bail};
 use k256::elliptic_curve::sec1::ToEncodedPoint;
-use k256::SecretKey;
+use k256::{PublicKey, SecretKey};
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
+
+/// Derive the 33-byte compressed SEC1 public key from a raw 32-byte big-endian
+/// secp256k1 scalar. Rejects zero or out-of-range scalars; the `SecretKey`
+/// zeroizes on drop.
+pub fn secp256k1_public_key(scalar: &[u8; KEY_BYTES]) -> anyhow::Result<[u8; 33]> {
+    let secret = SecretKey::from_slice(scalar).map_err(|_| anyhow!("invalid secp256k1 scalar"))?;
+    let encoded_public = secret.public_key().to_encoded_point(true);
+    let mut public_key = [0u8; 33];
+    public_key.copy_from_slice(encoded_public.as_bytes());
+    drop(secret);
+    Ok(public_key)
+}
+
+/// Validate a 33-byte compressed SEC1 secp256k1 public key on the curve.
+pub fn validate_secp256k1_compressed_public_key(bytes: &[u8]) -> anyhow::Result<[u8; 33]> {
+    if bytes.len() != 33 || !matches!(bytes[0], 0x02 | 0x03) {
+        bail!("expected a 33-byte compressed secp256k1 public key");
+    }
+    let pk = PublicKey::from_sec1_bytes(bytes)
+        .map_err(|_| anyhow!("invalid compressed secp256k1 public key"))?;
+    let encoded = pk.to_encoded_point(true);
+    if encoded.as_bytes() != bytes {
+        bail!("non-canonical compressed secp256k1 public key");
+    }
+    let mut out = [0u8; 33];
+    out.copy_from_slice(bytes);
+    Ok(out)
+}
 
 /// Generate a secp256k1 key with the OS CSPRNG and immediately seal its raw
 /// 32-byte big-endian scalar under the existing master/name-bound envelope.
