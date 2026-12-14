@@ -1,0 +1,69 @@
+{
+  "description": "Public known-answer vectors for avault rebox-key (Standard-to-Protected signing key and HD wallet re-boxing). Independently verified by @hpke/core + @noble/curves + @scure/bip32 and avault-core.",
+  "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1",
+  "hpke_info_utf8": "avault:blind-box:v1",
+  "aad_domain_utf8": "avault:blind-box:aad:v1",
+  "wrap_scheme_utf8": "machine-aesgcm-v1",
+  "recipient_private_key_hex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+  "recipient_public_key": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y=",
+  "ephemeral_private_key_hex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+  "cases": [
+    {
+      "mode": "keypair-secp256k1",
+      "context": {
+        "purpose": "standard-upgrade-keypair",
+        "request_id": "vop_vec_upgrade_secp_1",
+        "name": "ETH_TEST_KEY",
+        "curve": "secp256k1",
+        "expected_public_key_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      },
+      "operation_hash_hex": "a27988ed58cf9ead0dfb8ff30374d8ccaefda5be981226259e827b8d0a0f554d",
+      "aad_hex": "617661756c743a626c696e642d626f783a6161643a7631000000187374616e646172642d757067726164652d6b6579706169720000000c4554485f544553545f4b4559000000116d616368696e652d61657367636d2d7631000000010100000016766f705f7665635f757067726164655f736563705f310000000000000009736563703235366b3100000000000000000000000000000020a27988ed58cf9ead0dfb8ff30374d8ccaefda5be981226259e827b8d0a0f554d",
+      "plaintext_hex": "0000000000000000000000000000000000000000000000000000000000000001",
+      "box": {
+        "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1",
+        "enc": "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8=",
+        "ct": "9F5GIRgMbKkmWztnQeMtOydhMn8y4fUyz0WgkRfW6YelplUSmt7IbSHQnoCpphO9"
+      }
+    },
+    {
+      "mode": "keypair-ed25519",
+      "context": {
+        "purpose": "standard-upgrade-keypair",
+        "request_id": "vop_vec_upgrade_ed_1",
+        "name": "SOL_TEST_KEY",
+        "curve": "ed25519",
+        "expected_public_key_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+      },
+      "operation_hash_hex": "5f1de5737abe87a0e86bbf818c0737acf77508d487acc317f9fcf506ecd55994",
+      "aad_hex": "617661756c743a626c696e642d626f783a6161643a7631000000187374616e646172642d757067726164652d6b6579706169720000000c534f4c5f544553545f4b4559000000116d616368696e652d61657367636d2d7631000000010100000014766f705f7665635f757067726164655f65645f31000000000000000765643235353139000000000000000000000000000000205f1de5737abe87a0e86bbf818c0737acf77508d487acc317f9fcf506ecd55994",
+      "plaintext_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "box": {
+        "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1",
+        "enc": "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8=",
+        "ct": "9VxFJR0Ka6EvUTBrTO0iKzZzIWsn9+Iq1l+7jQrI9qbuxzAk2vxh986veAwMPcR6"
+      }
+    },
+    {
+      "mode": "hd-seed",
+      "context": {
+        "purpose": "standard-upgrade-hd-seed",
+        "request_id": "vop_vec_upgrade_hd_1",
+        "name": "HD_TEST_WALLET",
+        "expected_account0": {
+          "evm": "0237b0bb7a8288d38ed49a524b5dc98cff3eb5ca824c9f9dc0dfdb3d9cd600f299",
+          "bitcoin": "03cc8a4bc64d897bddc5fbc2f670f7a8ba0b386779106cf1223c6fc5d7cd6fc115",
+          "solana": "f036276246a75b9de3349ed42b15e232f6518fc20f5fcd4f1d64e81f9bd258f7"
+        }
+      },
+      "operation_hash_hex": "34aa020303ff37d496816f861d75fa3f440d3d5a6a169002ce37e13a94d8d2a2",
+      "aad_hex": "617661756c743a626c696e642d626f783a6161643a7631000000187374616e646172642d757067726164652d68642d736565640000000e48445f544553545f57414c4c4554000000116d616368696e652d61657367636d2d7631000000010100000014766f705f7665635f757067726164655f68645f31000000000000000768642d736565640000000000000000000000000000002034aa020303ff37d496816f861d75fa3f440d3d5a6a169002ce37e13a94d8d2a2",
+      "plaintext_hex": "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4",
+      "box": {
+        "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1",
+        "enc": "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8=",
+        "ct": "qu5NnMT8BaFu0pPM0LZ7ukKU9iz+WatCTl8OR+EMtkfvNu5q7MFAwfCyN9KrPxlonTUZ3rYIuYKcFpBIWA139WzF3FAxD0MIDcpxGl0NXc0="
+      }
+    }
+  ]
+}

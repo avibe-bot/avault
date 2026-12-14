@@ -37,8 +37,11 @@ mod verifying;
 
 pub use blind_box::{
     derive_blind_box_keypair_from_master, generate_blind_box_keypair, parse_blind_box_public_key,
+    rebox_standard_hd_seed, rebox_standard_keypair_ed25519, rebox_standard_keypair_secp256k1,
     seal_blind_box, BlindBox, BlindBoxContext, BlindBoxKeypair, BLIND_BOX_AAD_DOMAIN,
-    BLIND_BOX_HPKE_INFO, BLIND_BOX_PURPOSE_STANDARD_REVEAL, BLIND_BOX_SCHEME,
+    BLIND_BOX_HPKE_INFO, BLIND_BOX_PURPOSE_STANDARD_REVEAL,
+    BLIND_BOX_PURPOSE_STANDARD_UPGRADE_HD_SEED, BLIND_BOX_PURPOSE_STANDARD_UPGRADE_KEYPAIR,
+    BLIND_BOX_SCHEME,
 };
 pub use ed25519::{
     ed25519_public_key, generate_ed25519_keypair, import_solana_base58, import_solana_cli_json,
@@ -52,7 +55,10 @@ pub use hd::{
     derive_hd_private_key_with_address_type, validate_account, BitcoinAddressType,
     HdAccountPublicKeys, HdChain, BIP39_SEED_BYTES, HD_ACCOUNT_COUNT,
 };
-pub use secp256k1::generate_sealed_secp256k1_keypair;
+pub use secp256k1::{
+    generate_sealed_secp256k1_keypair, secp256k1_public_key,
+    validate_secp256k1_compressed_public_key,
+};
 pub use signing::{
     LocalSignerProvider, SignatureResult, SignatureScheme, SignerProvider,
     SIGN_SCHEME_ECDSA_SECP256K1_DER, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, SIGN_SCHEME_ED25519,
@@ -284,7 +290,14 @@ pub fn open_hd_seed(
 /// Strictly validate that `wrap_meta` JSON is a v1 Standard machine-key envelope
 /// with no unknown fields, no `record_meta` (Protected marker), and no conflicting scheme.
 pub fn validate_standard_wrap_meta(wrap_meta_json: &str) -> anyhow::Result<()> {
-    parse_strict_standard_wrap_meta(wrap_meta_json)?;
+    parse_strict_wrap_meta(wrap_meta_json, WRAP_SCHEME)?;
+    Ok(())
+}
+
+/// Strictly validate that `wrap_meta` JSON is a v1 Standard HD-seed machine-key envelope
+/// with exact map-only fields, no `record_meta`, and `HD_SEED_WRAP_SCHEME`.
+pub fn validate_hd_seed_wrap_meta(wrap_meta_json: &str) -> anyhow::Result<()> {
+    parse_strict_wrap_meta(wrap_meta_json, HD_SEED_WRAP_SCHEME)?;
     Ok(())
 }
 
@@ -359,10 +372,13 @@ impl<'de> Deserialize<'de> for StrictStandardWrapMeta {
     }
 }
 
-fn parse_strict_standard_wrap_meta(wrap_meta_json: &str) -> anyhow::Result<StrictStandardWrapMeta> {
+fn parse_strict_wrap_meta(
+    wrap_meta_json: &str,
+    expected_scheme: &str,
+) -> anyhow::Result<StrictStandardWrapMeta> {
     let meta: StrictStandardWrapMeta =
         serde_json::from_str(wrap_meta_json).map_err(|_| anyhow!("wrap_meta is not valid JSON"))?;
-    if meta.scheme != WRAP_SCHEME {
+    if meta.scheme != expected_scheme {
         bail!("unsupported wrap scheme");
     }
     if meta.v != WRAP_META_VERSION {
@@ -380,13 +396,42 @@ pub fn open_strict_name(
     name: &str,
     sealed: &Sealed,
 ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let meta = parse_strict_standard_wrap_meta(&sealed.wrap_meta)?;
+    let meta = parse_strict_wrap_meta(&sealed.wrap_meta, WRAP_SCHEME)?;
     let dek = unwrap_dek_with_aad(master_key, &meta.dek_nonce, &meta.wrapped_dek, &[])?;
     let value_nonce = decode_nonce(&sealed.nonce, "nonce")?;
     let ciphertext = unb64(&sealed.ciphertext, "ciphertext")?;
     decrypt_with_key(slice_to_key(&dek)?, &value_nonce, &ciphertext, &aad(name))
         .map(Zeroizing::new)
         .context("value decrypt failed")
+}
+
+/// Open a Standard-tier 64-byte HD seed envelope using strict map-only `wrap_meta`
+/// parsing and exact `HD_SEED_WRAP_SCHEME` name-bound AAD.
+pub fn open_hd_seed_strict(
+    master_key: &[u8; KEY_BYTES],
+    name: &str,
+    sealed: &Sealed,
+) -> anyhow::Result<Zeroizing<[u8; BIP39_SEED_BYTES]>> {
+    let meta = parse_strict_wrap_meta(&sealed.wrap_meta, HD_SEED_WRAP_SCHEME)?;
+    let dek = unwrap_dek_with_aad(master_key, &meta.dek_nonce, &meta.wrapped_dek, &[])?;
+    let value_nonce = decode_nonce(&sealed.nonce, "nonce")?;
+    let ciphertext = unb64(&sealed.ciphertext, "ciphertext")?;
+    let value = Zeroizing::new(
+        decrypt_with_key(
+            slice_to_key(&dek)?,
+            &value_nonce,
+            &ciphertext,
+            &aad_for_scheme(name, HD_SEED_WRAP_SCHEME),
+        )
+        .context("HD seed decrypt failed")?,
+    );
+    if value.len() != BIP39_SEED_BYTES {
+        bail!("HD seed envelope has invalid length");
+    }
+    let mut seed = Zeroizing::new([0u8; BIP39_SEED_BYTES]);
+    seed.copy_from_slice(value.as_slice());
+    drop(value);
+    Ok(seed)
 }
 
 /// Reverse [`seal`]. Returns plaintext in a zeroizing buffer; the caller must
