@@ -155,7 +155,7 @@ for mode, req in cases:
     if parsed.get("name") != req["name"] or parsed.get("mode") != mode:
         raise SystemExit(f"FAIL: rebox-key {mode} unexpected response header: {parsed}")
     bb = parsed.get("blind_box") or {}
-    if not bb.get("enc") or not bb.get("ciphertext"):
+    if bb.get("scheme") != "hpke-x25519-hkdfsha256-aes256gcm-v1" or not bb.get("enc") or not bb.get("ct"):
         raise SystemExit(f"FAIL: rebox-key {mode} missing blind_box fields: {parsed}")
     print(f"ok: --store keychain rebox-key {mode} succeeded against real temporary Keychain")
 
