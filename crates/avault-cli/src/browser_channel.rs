@@ -107,8 +107,9 @@ pub(super) fn command(args: &[OsString], config: &CliConfig) -> anyhow::Result<u
             let mut receive = Zeroizing::new([0; 44]);
             let mut send = Zeroizing::new([0; 44]);
             let receive_len =
-                URL_SAFE_NO_PAD.encode_slice(&*response.receive_key, &mut receive[..])?;
-            let send_len = URL_SAFE_NO_PAD.encode_slice(&*response.send_key, &mut send[..])?;
+                URL_SAFE_NO_PAD.encode_slice(response.receive_key.as_slice(), &mut receive[..])?;
+            let send_len =
+                URL_SAFE_NO_PAD.encode_slice(response.send_key.as_slice(), &mut send[..])?;
             let reply = RespondReply {
                 flight2: URL_SAFE_NO_PAD.encode(response.flight2),
                 receive_key: std::str::from_utf8(&receive[..receive_len])?,
