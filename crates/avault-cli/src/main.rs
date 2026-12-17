@@ -2,6 +2,7 @@
 //!
 //! One-shot CLI: control via argv/JSON, bulk blobs via stdin, results via stdout.
 
+mod browser_channel;
 mod system;
 
 use anyhow::{anyhow, bail, Context};
@@ -100,6 +101,8 @@ USAGE:
     avault seal --name NAME --blind-box
     avault system seal --key sys.im.example.default.token < value
     avault system unseal --key sys.im.example.default.token < envelope.json
+    avault browser-channel provision < browser-key-request.json
+    avault browser-channel respond < browser-handshake-request.json
     avault generate-secret --name NAME --type password --length N [--no-digits] [--no-symbols] [--no-lookalikes]
     avault generate-secret --name NAME --type hex|base64 --bytes N
     avault deliver run --name NAME --env VAR [--envelope-file PATH] -- COMMAND [ARGS...]
@@ -174,6 +177,18 @@ fn error_exit_status(err: &anyhow::Error) -> u8 {
     }
 }
 
+// Stdin/Stdout's global buffered readers/writers may retain a copy of a credential even
+// after a read/flush. Use unbuffered handles for this plaintext pipe protocol (also binary
+// on Windows); only our own zeroizing buffers should stage the value.
+#[cfg(unix)]
+fn unbuffered(handle: impl std::os::fd::AsFd) -> io::Result<fs::File> {
+    Ok(fs::File::from(handle.as_fd().try_clone_to_owned()?))
+}
+#[cfg(windows)]
+fn unbuffered(handle: impl std::os::windows::io::AsHandle) -> io::Result<fs::File> {
+    Ok(fs::File::from(handle.as_handle().try_clone_to_owned()?))
+}
+
 fn run(args: Vec<OsString>) -> anyhow::Result<u8> {
     avault_store::harden_process_memory();
     let (config, args) = parse_global_options(args)?;
@@ -194,6 +209,7 @@ fn run(args: Vec<OsString>) -> anyhow::Result<u8> {
             Ok(0)
         }
         "system" => system::command(&args[1..], &config),
+        "browser-channel" => browser_channel::command(&args[1..], &config),
         "seal" => seal_cmd(&args[1..], &config, &mut stdin),
         "generate-secret" => generate_secret_cmd(&args[1..], &config, &mut stdin),
         "deliver" => deliver_cmd(&args[1..], &config, &mut stdin),

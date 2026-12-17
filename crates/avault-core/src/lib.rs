@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 mod blind_box;
+pub mod browser_channel;
 mod ed25519;
 mod generate_secret;
 mod hd;
