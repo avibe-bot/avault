@@ -12,7 +12,7 @@
 
 Build **`avault`** — a small, hardened **Rust** key-custody core under the `avibe-bot` org — and make it the only component in Avibe that ever holds key material or performs cryptography. We write it fresh (we do **not** fork `vt`), but we borrow `vt`'s proven ideas: a pure crypto core (`derive_dek` / AEAD-with-AAD / `Zeroizing`) and the "agent-as-DEK-broker" release protocol.
 
-For **User Vault**, Avibe (Python) keeps metadata and orchestration; it never receives a decrypted user value or a custody key. Avibe is separately a consumer of **its own runtime credentials**. Only those records can be unsealed to the caller (§10.1).
+For **User Vault**, Avibe (Python) keeps metadata and orchestration; it never receives a decrypted user value or a custody key. Avibe is separately a consumer of **its own runtime credentials**. Only those records can be unsealed to the caller (§10.1). The browser account channel has a separate machine-rooted handshake interface (§10.2).
 
 `avault` integrates the same way `askill` does: a dependency that `vibe runtime prepare` ensures, resolved on `PATH`, surfaced in Settings · Dependencies.
 
@@ -351,6 +351,32 @@ There are **no AAD fallbacks**. Removing the outer metadata cannot make the reco
 in a User Vault operation, and adding system metadata to an old P0, P1 or protected
 record cannot make `system unseal` open it. A User Vault reader also rejects an explicit
 `domain: "system"` before opening. See `crates/avault-core/tests/fixtures/system_secret_aad_vector.json`.
+
+### 10.2 Browser account channel static identity
+
+The verified one-shot `browser-channel provision` operation generates a random X25519
+static key and returns its public key and a sealed key record. It derives the AES-256-GCM
+wrapping key from the machine root using HKDF-SHA256 with the 32 raw pairing epoch bytes
+as the salt and `avault:avibe.browser.v2:static-key:v1` as the info. The pairing epoch is
+also the AEAD associated data. The sealed record contains a 12-byte random nonce, the
+32-byte encrypted static key and the 16-byte tag. User Vault blind boxes and system
+credentials have separate keys and formats.
+
+`browser-channel respond` opens the record only for its supplied `pairing_epoch` and
+checks that the derived public key matches `public_key`. It processes the fixed
+`Noise_NK_25519_AESGCM_SHA256` pattern with the `avibe.browser.v2` prologue and an empty
+payload in each flight. The only success fields are `flight2`, `receive_key`, and
+`send_key`. Send and receive are relative to the responder. Both flight input and output
+are 48 bytes. The public key, sealed record and binary flights and keys use canonical
+unpadded base64url. The pairing epoch is 64 lowercase hexadecimal characters. Unknown
+request fields and non-contributory X25519 inputs are errors.
+
+Avibe owns the current pairing and retirement state, then uses the session keys for its
+existing transport and account admission. The static private key is only held by the
+hardened one-shot helper. The helper wipes the secret buffers it owns. The model has the
+same OS account boundary as other machine-rooted operations. It depends on Avibe to
+refuse retired epochs, and does not claim that replacing both config and custody state
+with an old backup can be prevented locally.
 
 ---
 
