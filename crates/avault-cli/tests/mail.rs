@@ -35,7 +35,9 @@ fn uuid() -> &'static str {
     text(&vectors()["letters"][0]["letter_id"])
 }
 fn slot(name: &str) -> &'static Value {
-    &vectors()[name]["slot"]
+    let value = &vectors()[name]["slot"];
+    assert!(value.is_object(), "missing vector slot {name:?}");
+    value
 }
 fn recipient(s: &Value) -> Value {
     json!({"instance_id":s["instance_id"],"seal_key":s["seal_key"],"sign_key":s["sign_key"],"key_id":s["key_id"]})
@@ -712,19 +714,18 @@ fn agent_has_no_mail_rpc() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut frames = Vec::new();
+    let sealed_letter = &vectors()["letters"][0]["sealed"];
+    assert!(sealed_letter.is_string());
     let realistic = [
-        (
-            "provision",
-            json!({"backend_origin":"https://mail.example:8443","instance_id":CANARY}),
-        ),
-        ("attest", json!({"slot":slot("alice")})),
+        ("provision", binding(CANARY)),
+        ("attest", json!({"slot":slot("sender")})),
         (
             "seal",
-            seal_request(slot("alice"), slot("bob"), b"agent-must-reject"),
+            seal_request(slot("sender"), slot("recipient"), b"agent-must-reject"),
         ),
         (
             "open",
-            open_request(slot("bob"), &letter(&vectors()["letters"][0]["wire"])),
+            open_request(slot("recipient"), &letter(sealed_letter)),
         ),
     ];
     for (op, payload) in realistic {
