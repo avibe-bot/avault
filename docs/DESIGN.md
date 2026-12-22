@@ -1466,7 +1466,7 @@ shared token, or interactive unlock is added to either system RPC.
 
 ### Mail transport (contract; CLI implementation in the companion CLI PR)
 
-`mail provision|attest|seal|open` is one-shot only, with the closed request and result schemas below. `open` returns content only to the local mail consumer. Exit 0 requires inspecting `status`; `rejected` has no payload. Exit 77 means Keychain authorization required, 70 other helper failure. A failed, incomplete or unrecognized response is never evidence against a letter.
+`mail provision|attest|seal|open` is one-shot only, with the closed request and result schemas below. `open` returns content only to the local mail consumer. For `open`, exit 0 requires inspecting `status`; the other verbs return exactly their listed result or fail, never `rejected`. An `open` result of `rejected` has no payload. Exit 77 means Keychain authorization required, 70 other helper failure. A failed, incomplete or unrecognized response is never evidence against a letter.
 
 One UTF-8 JSON object each way over private pipes, exact fields, compact output without
 newline. Caps include framing, per pipe. No payload in argv, environment or files. Strings

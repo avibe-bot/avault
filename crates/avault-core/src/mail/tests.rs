@@ -49,6 +49,14 @@ fn slot(v: &Value) -> Slot {
         },
     }
 }
+fn proof_identity(v: &Value) -> Recipient {
+    Recipient {
+        instance_id: text(&v["instance_id"]).into(),
+        seal_key: key(&v["X"]),
+        sign_key: key(&v["A"]),
+        key_id: key(&v["K"]),
+    }
+}
 fn fixture(name: &str) -> (Key, Slot) {
     let v = &vectors()[name];
     (key(&v["master"]), slot(&v["slot"]))
@@ -82,7 +90,7 @@ fn pinned_file_and_canonical_inputs() {
     let source = std::str::from_utf8(FILE).unwrap().replace("\r\n", "\n");
     assert_eq!(
         digest(source.as_bytes()),
-        "3b6cc075a5ff34983ae91d7fb0fa7235fd62afd55e71da67453b272843f0cea2"
+        "91a98fc2a95e90f904d083c0daaa9aa0a07b746a5e81c95933d9976c16421258"
     );
     let v = &vectors()["validators"];
     for (set, expected) in [("valid", true), ("invalid", false)] {
@@ -120,9 +128,12 @@ fn slot_wrap_unwrap_and_registration_known_answers() {
         assert_eq!(hash(&[b"avault:mail:slot-salt:v1\0", &b]), key(&v["salt"]));
         assert_eq!(*wrap_key(&m, &b).unwrap(), key(&v["W"]));
         assert_eq!(slot_aad(&b, r), bytes(&v["aad"]));
-        let pair = Zeroizing::new([key(&v["x"]), key(&v["a"])].concat().try_into().unwrap());
+        let mut pair = Zeroizing::new([0; 64]);
+        pair[..32].copy_from_slice(&key(&v["x"]));
+        pair[32..].copy_from_slice(&key(&v["a"]));
         let n = bytes(&v["nonce"]).try_into().unwrap();
-        let sealed = wrap(&m, &b, r, pair, &n).unwrap();
+        let sealed = wrap(&m, &b, r, &mut pair, &n).unwrap();
+        assert_eq!(pair.as_slice(), &sealed[13..77]);
         assert_eq!(sealed.len(), 93);
         assert_eq!(encode(&sealed).len(), 124);
         assert_eq!(sealed, bytes(&v["sealed_slot"]));
@@ -406,10 +417,14 @@ fn every_x25519_position_rejects_noncanonical_or_noncontributory_inputs() {
         let x = key(&case["value"]);
         assert!(!valid_x(&x));
         let bad = Recipient {
+            instance_id: text(&case["instance_id"]).into(),
             seal_key: x,
+            sign_key: key(&case["A"]),
             key_id: key(&case["K"]),
-            ..s.identity.clone()
         };
+        assert_eq!(bad.instance_id, s.identity.instance_id);
+        assert_eq!(bad.sign_key, s.identity.sign_key);
+        assert_eq!(bad.key_id, key_id(&x, &bad.sign_key));
         let proof = bytes(&case["proof"]);
         assert!(verify(&bad.sign_key, &bad.registration(), &proof));
         assert!(!verify_registration_proof(&bad, &proof));
@@ -447,23 +462,41 @@ fn ed25519_grid_checks_each_point_before_the_equation() {
     let data = vectors();
     let rows = list(&data["ed25519_grid"]);
     assert_eq!(rows.len(), 64);
-    let a0 = CompressedEdwardsY(key(&rows[0]["A"])).decompress().unwrap();
-    let r0 = CompressedEdwardsY(key(&rows[0]["R"])).decompress().unwrap();
+    let (_, sender) = fixture("sender");
+    let a0 = CompressedEdwardsY(sender.identity.sign_key)
+        .decompress()
+        .unwrap();
+    let mut strict_count = 0;
     for (index, v) in rows.iter().enumerate() {
         let (i, j) = (number(&v["i"]), number(&v["j"]));
         assert_eq!((i, j), (index / 8, index % 8));
-        let a = key(&v["A"]);
-        let r = key(&v["R"]);
+        let identity = proof_identity(v);
+        assert_eq!(identity.instance_id, sender.identity.instance_id);
+        assert_eq!(identity.seal_key, sender.identity.seal_key);
+        let a = identity.sign_key;
+        assert_eq!(identity.key_id, key_id(&identity.seal_key, &a));
         assert_eq!(a, (a0 + EIGHT_TORSION[i]).compress().to_bytes());
-        assert_eq!(r, (r0 + EIGHT_TORSION[j]).compress().to_bytes());
+        let r = key(&v["R"]);
+        let point = CompressedEdwardsY(r).decompress().unwrap();
+        assert!((point - EIGHT_TORSION[j]).is_torsion_free());
         assert_eq!(valid_point(&a), i == 0);
         assert_eq!(valid_point(&r), j == 0);
-        let sig = [r, key(&v["S"])].concat();
+
         let msg = bytes(&v["message"]);
-        assert_eq!(msg, bytes(&data["sender"]["proof_preimage"]));
-        assert_eq!(v["expected_valid"], index == 0);
-        assert_eq!(verify(&a, &msg, &sig), index == 0);
+        assert_eq!(msg, identity.registration());
+        let proof = bytes(&v["proof"]);
+        let sig = Signature::from_components(r, key(&v["S"]));
+        assert_eq!(proof, sig.to_bytes());
+        let expected = (i, j) == (0, 0);
+        assert_eq!(v["expected_valid"], expected);
+        assert_eq!(verify(&a, &msg, &sig.to_bytes()), expected);
+        assert_eq!(verify_registration_proof(&identity, &proof), expected);
+        let vk = VerifyingKey::from_bytes(&a).unwrap();
+        strict_count += usize::from(vk.verify_strict(&msg, &sig).is_ok());
     }
+    // The library and mail profiles differ on this fixed corpus. A test
+    // with only broken signatures would not exercise the subgroup checks.
+    assert_eq!(strict_count, 43);
 }
 
 #[test]
@@ -473,18 +506,17 @@ fn proof_substitution_and_ed25519_profile() {
     let (sm, s) = fixture("sender");
     let proof = attest(&sm, &s).unwrap();
     for case in list(&v["proofs"]) {
-        let identity = Recipient {
-            instance_id: text(&case["instance_id"]).into(),
-            seal_key: key(&case["X"]),
-            sign_key: key(&case["A"]),
-            key_id: key(&case["K"]),
-        };
+        let identity = proof_identity(case);
         assert!(identity.valid());
         assert!(!verify_registration_proof(
             &identity,
             &bytes(&case["proof"])
         ));
     }
+    let raw = key(&v["ed25519_points"]["noncanonical_y"]);
+    let point = CompressedEdwardsY(raw).decompress().unwrap();
+    assert!(!point.is_small_order());
+    assert_ne!(point.compress().to_bytes(), raw);
     for val in v["ed25519_points"].as_object().unwrap().values() {
         let a = key(val);
         assert!(!valid_point(&a));
@@ -499,7 +531,9 @@ fn proof_substitution_and_ed25519_profile() {
         sig[..32].copy_from_slice(&a);
         assert!(!verify_registration_proof(&s.identity, &sig));
     }
-    for val in v["scalars"].as_object().unwrap().values() {
+    let scalars = v["scalars"].as_object().unwrap();
+    assert!(scalars.contains_key("S_plus_L"));
+    for val in scalars.values() {
         let mut sig = proof;
         sig[32..].copy_from_slice(&key(val));
         assert!(!verify_registration_proof(&s.identity, &sig));
@@ -511,10 +545,40 @@ fn authenticated_inner_mutations_reach_frame_checks() {
     let (m, r) = fixture("recipient");
     let local = open_slot(&m, &r).unwrap();
     let t = r.identity.transcript(id()).unwrap();
-    for case in list(&vectors()["negative"]["inner"]) {
+    let cases = list(&vectors()["negative"]["inner"]);
+    for name in [
+        "A_mixed",
+        "R_mixed",
+        "A_noncanonical_y",
+        "R_noncanonical_y",
+        "S_plus_L",
+    ] {
+        assert!(
+            cases.iter().any(|case| case["name"] == name),
+            "missing {name}"
+        );
+    }
+    for case in cases {
         let sealed = bytes(&case["sealed"]);
         let raw = independent_open(&local.receive, &sealed, &aad(&t));
         assert_eq!(digest(&raw), case["frame_sha256_hex"]);
+        if case["name"] == "A_mixed" {
+            // Check the authenticated instance frame against the library
+            // profile as a control before demanding mail-profile rejection.
+            let mut rest = raw.as_slice();
+            assert_eq!(take(&mut rest, 2).unwrap(), [VERSION, INSTANCE]);
+            let sender = std::str::from_utf8(lp(&mut rest, 128).unwrap()).unwrap();
+            let x: &Key = take(&mut rest, 32).unwrap().try_into().unwrap();
+            let a: &Key = take(&mut rest, 32).unwrap().try_into().unwrap();
+            let content = lp(&mut rest, INSTANCE_MAX).unwrap();
+            let sig = Signature::from_slice(take(&mut rest, 64).unwrap()).unwrap();
+            let msg = signed(INSTANCE, sender, &key_id(x, a), &t, content);
+            assert!(!valid_point(a));
+            VerifyingKey::from_bytes(a)
+                .unwrap()
+                .verify_strict(&msg, &sig)
+                .unwrap();
+        }
         assert!(
             parse_frame(&raw, &r.identity.instance_id, &t).is_none(),
             "{}",
@@ -530,8 +594,19 @@ fn outer_mismatches_are_uniform_rejections_including_valid_k2_mail() {
     let v = &data["negative"];
     let (m, r) = fixture("recipient");
     let (m2, r2) = fixture("replacement");
-    for case in list(&v["outer"]) {
+    let local = open_slot(&m, &r).unwrap();
+    let t = r.identity.transcript(id()).unwrap();
+    let cases = list(&v["outer"]);
+    assert!(cases.iter().any(|case| case["name"] == "enc_bit_255"));
+    for case in cases {
         let wire = bytes(&case["sealed"]);
+        if case["name"] == "enc_bit_255" {
+            assert_ne!(wire[31] & 0x80, 0);
+            assert_eq!(
+                independent_open(&local.receive, &wire, &aad(&t)),
+                bytes(&data["letters"][0]["padded_frame"])
+            );
+        }
         if case["name"] == "replacement_key" {
             opened(decide(&m2, &r2, id(), wire.clone()));
         }

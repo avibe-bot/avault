@@ -338,7 +338,7 @@ pub fn provision(master: &Key, backend_origin: &str, instance_id: &str) -> Resul
     if !identity.valid() {
         return Err(MailError);
     }
-    let sealed_slot = wrap(master, &b, &identity, pair, &nonce)?;
+    let sealed_slot = wrap(master, &b, &identity, &mut pair, &nonce)?;
     Ok(Slot {
         backend_origin: backend_origin.to_owned(),
         identity,
@@ -350,14 +350,14 @@ fn wrap(
     master: &Key,
     b: &[u8],
     identity: &Recipient,
-    mut pair: Zeroizing<[u8; 64]>,
+    pair: &mut [u8; 64],
     nonce: &[u8; 12],
 ) -> Result<Vec<u8>, MailError> {
     let w = wrap_key(master, b)?;
     let tag = Aes256Gcm::new((&*w).into())
-        .encrypt_in_place_detached(Nonce::from_slice(nonce), &slot_aad(b, identity), &mut *pair)
+        .encrypt_in_place_detached(Nonce::from_slice(nonce), &slot_aad(b, identity), pair)
         .map_err(|_| MailError)?;
-    Ok([&[VERSION][..], nonce, &*pair, &tag].concat())
+    Ok([&[VERSION][..], nonce, pair, &tag].concat())
 }
 
 fn open_slot(master: &Key, slot: &Slot) -> Result<Keys, MailError> {

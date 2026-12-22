@@ -10,7 +10,8 @@
 //! Design: see `docs/DESIGN.md` (§10 envelope, §11 memory hygiene, Appendix B).
 //!
 //! User Vault plaintext is returned only in `Zeroizing` buffers for delivery, never to the
-//! orchestrator. Only the separate system-secret domain can be opened for the runtime itself.
+//! orchestrator. Only the separate system-secret and mail domains (DESIGN §§10.1, 10.3)
+//! can be opened for the local service itself.
 //!
 //! `verifying` is the one keyless path: it checks a public signature against a public key
 //! and digest and returns only whether it verifies.
