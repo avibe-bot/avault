@@ -1464,7 +1464,7 @@ Keychain denial is instead a **frame** failure, with no partial plaintext; in pa
 `keychain_authorization_required` retains its existing code and authorize hint. No grant,
 shared token, or interactive unlock is added to either system RPC.
 
-### Mail transport (contract; CLI implementation in the companion CLI PR)
+### Mail transport
 
 `mail provision|attest|seal|open` is one-shot only, with the closed request and result schemas below. `open` returns content only to the local mail consumer. For `open`, exit 0 requires inspecting `status`; the other verbs return exactly their listed result or fail, never `rejected`. An `open` result of `rejected` has no payload. Exit 77 means Keychain authorization required, 70 other helper failure. A failed, incomplete or unrecognized response is never evidence against a letter.
 

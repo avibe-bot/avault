@@ -3,6 +3,7 @@
 //! One-shot CLI: control via argv/JSON, bulk blobs via stdin, results via stdout.
 
 mod browser_channel;
+mod mail;
 mod system;
 
 use anyhow::{anyhow, bail, Context};
@@ -103,6 +104,10 @@ USAGE:
     avault system unseal --key sys.im.example.default.token < envelope.json
     avault browser-channel provision < browser-key-request.json
     avault browser-channel respond < browser-handshake-request.json
+    avault mail provision
+    avault mail attest
+    avault mail seal
+    avault mail open
     avault generate-secret --name NAME --type password --length N [--no-digits] [--no-symbols] [--no-lookalikes]
     avault generate-secret --name NAME --type hex|base64 --bytes N
     avault deliver run --name NAME --env VAR [--envelope-file PATH] -- COMMAND [ARGS...]
@@ -210,6 +215,7 @@ fn run(args: Vec<OsString>) -> anyhow::Result<u8> {
         }
         "system" => system::command(&args[1..], &config),
         "browser-channel" => browser_channel::command(&args[1..], &config),
+        "mail" => mail::command(&args[1..], &config),
         "seal" => seal_cmd(&args[1..], &config, &mut stdin),
         "generate-secret" => generate_secret_cmd(&args[1..], &config, &mut stdin),
         "deliver" => deliver_cmd(&args[1..], &config, &mut stdin),

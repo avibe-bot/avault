@@ -78,6 +78,56 @@ for store in keychain auto; do
     check_denied "$store system unseal" "$other" --store "$store" system unseal --key "$system_key" <<< "$system_envelope"
 done
 
+# Mail payloads stay on private pipes. Denial must win over an unreadable
+# letter, including null and duplicate fields, without any stdout decision.
+python3 - "$creator" "$other" <<'PY' || failures=$((failures + 1))
+import json
+import subprocess
+import sys
+
+creator, other = sys.argv[1:]
+
+def compact(obj):
+    return json.dumps(obj, separators=(",", ":")).encode()
+
+def mail(binary, store, verb, body):
+    return subprocess.run(
+        [binary, "--store", store, "mail", verb],
+        input=body, capture_output=True, timeout=20,
+    )
+
+def authorized(verb, obj):
+    result = mail(creator, "keychain", verb, compact(obj))
+    if result.returncode != 0 or result.stderr:
+        raise SystemExit(f"FAIL: authorized mail {verb} exited {result.returncode}")
+    return result.stdout
+
+binding = {"backend_origin": "https://test.example", "instance_id": "sender"}
+slot = json.loads(authorized("provision", binding))
+peer = json.loads(authorized("provision", dict(binding, instance_id="recipient")))
+proof = json.loads(authorized("attest", {"slot": slot}))
+if set(proof) != {"proof"} or len(proof["proof"]) != 86:
+    raise SystemExit("FAIL: authorized mail attest returned the wrong shape")
+null = {"slot": slot, "letter": None}
+if authorized("open", null) != b'{"status":"rejected"}':
+    raise SystemExit("FAIL: authorized mail open did not reject null")
+
+recipient = {k: peer[k] for k in ("instance_id", "seal_key", "sign_key", "key_id")}
+uuid = "aabbccdd-1234-4e56-9a87-0123456789ab"
+seal = {"slot": slot, "recipient": recipient, "letter_id": uuid, "content": "eA"}
+bad = {"slot": slot, "letter": {"letter_id": uuid, "sealed": "!"}}
+duplicate = b'{"letter":{"sealed":"AA","sealed":"AA","letter_id":"' + uuid.encode() + b'"},"slot":' + compact(slot) + b'}'
+large = {"slot": slot, "letter": {"letter_id": uuid, "sealed": "A" * 1485547}}
+for store in ("keychain", "auto"):
+    for verb, body in (("provision", compact(binding)), ("attest", compact({"slot": slot})),
+                       ("seal", compact(seal)), ("open", compact(bad)), ("open", compact(null)),
+                       ("open", duplicate), ("open", compact(large))):
+        denied = mail(other, store, verb, body)
+        if denied.returncode != 77 or denied.stdout or b"run `avault key authorize`" not in denied.stderr:
+            raise SystemExit(f"FAIL: unauthorized {store} mail {verb} violated exit-77 contract")
+    print(f"ok: --store {store} mail denial precedes letter handling with empty stdout")
+PY
+
 # Exercise `rebox-key` (all 3 modes + negative wrong-pubkey + unauthorized exit-77) against the
 # real temporary macOS Keychain (never touches machine.key file storage).
 if [[ -e "$AVAULT_HOME/machine.key" ]]; then
