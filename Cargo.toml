@@ -44,6 +44,7 @@ url = "2"
 hpke = { version = "0.13", default-features = false, features = ["alloc", "x25519"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 k256 = { version = "0.13", features = ["ecdsa", "schnorr", "sha256", "arithmetic"] }
+curve25519-dalek = { version = "4.1.3", default-features = false }
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 bs58 = "0.5"
 hex = "0.4"

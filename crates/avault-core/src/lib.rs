@@ -30,6 +30,7 @@ pub mod browser_channel;
 mod ed25519;
 mod generate_secret;
 mod hd;
+pub mod mail;
 mod secp256k1;
 mod signing;
 pub mod system_secret;
