@@ -25,7 +25,9 @@ scrypt.workspace = true
 hpke.workspace = true
 x25519-dalek.workspace = true
 k256.workspace = true
+curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
+url.workspace = true
 bs58.workspace = true
 hex.workspace = true
 

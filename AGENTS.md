@@ -15,6 +15,8 @@ whole reason to exist is to keep keys and plaintext out of the Python agent runt
 > User Vault verbs never return plaintext or custody keys. Only `system unseal` may return
 > Avibe's own `sys.*` credential to its runtime, using a separate authenticated domain
 > (DESIGN §10.1); never accept a User Vault envelope there.
+> One-shot `mail open` accepts only the authenticated mail format of DESIGN §10.3
+> and returns content to the mail service, never a Vault value or private key.
 
 ## 2. Architecture
 

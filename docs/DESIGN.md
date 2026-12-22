@@ -12,7 +12,7 @@
 
 Build **`avault`** — a small, hardened **Rust** key-custody core under the `avibe-bot` org — and make it the only component in Avibe that ever holds key material or performs cryptography. We write it fresh (we do **not** fork `vt`), but we borrow `vt`'s proven ideas: a pure crypto core (`derive_dek` / AEAD-with-AAD / `Zeroizing`) and the "agent-as-DEK-broker" release protocol.
 
-For **User Vault**, Avibe (Python) keeps metadata and orchestration; it never receives a decrypted user value or a custody key. Avibe is separately a consumer of **its own runtime credentials**. Only those records can be unsealed to the caller (§10.1). The browser account channel has a separate machine-rooted handshake interface (§10.2).
+For User Vault, Python orchestrates; it never receives decrypted values or custody keys. The local service consumes only its own runtime credentials through §10.1 and separately receives opened mail through §10.3. Neither interface accepts User Vault records. The browser account channel has a separate machine-rooted handshake interface (§10.2).
 
 `avault` integrates the same way `askill` does: a dependency that `vibe runtime prepare` ensures, resolved on `PATH`, surfaced in Settings · Dependencies.
 
@@ -51,7 +51,7 @@ The danger of weak hygiene scales with **how long a secret lives × how often it
 - A **long-lived master key** held in Python is catastrophic — one key, alive for the whole daemon lifetime, unlocking every secret, un-zeroizable, GC-copied, swappable.
 - A **transient single value** crossing one request handler is a different magnitude — bounded, single-secret, single-request.
 
-The fix is therefore **not** "make sure no byte ever touches Python" (an absolutist claim that is impossible to fully honor and not the real issue). The fix is: **Python is never the component that holds keys, performs decryption, or keeps reusable secret state.** That is fully achievable, and it is what `avault` guarantees.
+The User Vault invariant is therefore not that no byte ever touches Python. It is that Python orchestrates: it never receives decrypted values or custody keys, performs User Vault decryption or keeps reusable User Vault secret state.
 
 ### 1.4 Why a fresh project, not a fork of `vt`
 
@@ -71,7 +71,7 @@ Forking it means inheriting the macOS shell we would rip out, while still rebuil
 **Goals**
 
 - One hardened Rust component is the sole holder of key material and sole crypto engine.
-- Python never holds keys, never decrypts, never holds reusable secret state.
+- For User Vault, Python never holds custody keys, decrypts or holds reusable secret state.
 - Cross-platform (macOS / Linux / headless), local-first.
 - Two explicit trust roots selectable per secret.
 - Integrate as a `vibe runtime prepare` dependency, mirroring `askill`.
@@ -131,11 +131,11 @@ If a secret must be usable by an unattended agent, the machine must be able to d
 
 ## 5. The blind-box boundary
 
-`avault` holds a keypair; its **public key** is known to the browser. The rule:
+For User Vault blind boxes, `avault` holds a keypair; its **public key** is known to the browser. The rule:
 
-> `avault` holds an **X25519** keypair; its public key is published to the browser via the daemon. Any sensitive datum that must cross the machine boundary is **sealed to that public key with HPKE** (RFC 9180 — DHKEM-X25519-HKDF-SHA256 / AES-256-GCM), producing an opaque envelope `{enc, ct‖tag}`. Python only ever relays a **blob it cannot open**. `avault` is the sole opener — and **plaintext only goes _into_ `avault`; it never comes back _out_ to Python.** `avault` returns only ciphertext, delivery side-effects, exit codes, or signatures. (Protected-tier callers must **pin / attest** `avault`'s public key — see §11.4.)
+> `avault` holds an **X25519** keypair; its public key is published to the browser via the daemon. Sensitive User Vault input crossing the machine boundary is **sealed to that public key with HPKE** (RFC 9180 — DHKEM-X25519-HKDF-SHA256 / AES-256-GCM), producing an opaque envelope `{enc, ct‖tag}`. Python only ever relays a **blob it cannot open**. `avault` is the sole opener — and **plaintext only goes _into_ `avault`; it never comes back _out_ to Python.** `avault` returns only ciphertext, delivery side-effects, exit codes, or signatures. (Protected-tier callers must **pin / attest** `avault`'s public key — see §11.4.)
 
-This makes "does a byte touch Python?" the wrong question. Python carries only blind boxes and ciphertext; the **keys** (machine key, VMK, DEKs, `avault`'s private key) are never in Python; and `avault`'s API is shaped so cleartext can never flow back to its caller.
+On these paths Python carries only blind boxes and ciphertext; the **keys** (machine key, VMK, DEKs, `avault`'s private key) are never in Python, and User Vault verbs never return decrypted values. The separate consuming principals in §§10.1 and 10.3 cannot use those interfaces to open a blind box.
 
 ### 5.1 What Python holds on each path
 
@@ -378,6 +378,86 @@ same OS account boundary as other machine-rooted operations. It depends on Avibe
 refuse retired epochs, and does not claim that replacing both config and custody state
 with an old backup can be prevented locally.
 
+### 10.3 Mail identity
+
+A letter is not a Vault secret. The local Avibe mail service is the consuming principal of one-shot `mail open`. Only an authenticated mail slot and a correctly signed letter addressed to it can return content to that service. This is not sender trust, a grant, Agent delivery, `system unseal` or a general decryption or signing facility. No private key is returned. Admission, directory continuity and mailbox access belong to Avibe. The machine-rooted OS-account boundary and its same-UID limits apply.
+
+**Encoding and binding.** `LP(b) = u32be(len(b)) || b`, `D(s) = ASCII(s) || 00`, `H = SHA-256`.
+Numbers in byte layouts are hex. Use decoded bytes throughout. JSON binary strings are
+unpadded base64url; decoding then re-encoding must give exactly the original text.
+`I` is the backend's exact case-sensitive instance ID (1–128 ASCII letters, digits, `_` or
+`-`). `O` is the live paired backend's canonical HTTPS origin, at most 512 ASCII bytes:
+`https://` plus lowercase DNS A-labels without a final dot, canonical dotted IPv4, or
+bracketed lowercase RFC 5952 §4 IPv6. No zone or IPv4-mapped address, including all-hex
+spellings. Include only a non-default decimal port 1–65535 without leading zeros; omit
+443. Reject userinfo, path (even `/`), query, fragment, escapes, backslashes and whitespace.
+Do not normalize a supplied binding or accept one from the relay.
+
+**Keys and slot.** Generate independent, uniform X25519 input `x` (32 bytes, pre-clamp),
+Ed25519 seed `a` (32 bytes) and nonce `N` (12 bytes) from the OS CSPRNG. `X` and `A` are
+the corresponding public keys. For the 32-byte machine master `M`:
+
+```text
+K = H(D("avibe-mail:key:v1") || X || A)
+proof = Ed25519.Sign(a, D("avibe-mail:register:v1") || LP(I) || X || A)
+B = LP(O) || LP(I)
+salt = H(D("avault:mail:slot-salt:v1") || B)
+W = HKDF-SHA256(IKM=M, salt=salt, info=D("avault:mail:slot-key:v1"), length=32)
+aad = D("avault:mail:slot-aad:v1") || 01 || B || X || A || K
+sealed_slot = 01 || N || AES-256-GCM.Seal(W, N, x || a, aad)
+```
+
+The slot is exactly 93 bytes including the 16-byte tag. Authenticate it and compare all
+three re-derived public values in constant time. No other version, wrap, AAD or old key
+fallback. Replace both keys together. Pairing epoch fences use, not wrapping. Attest
+from the saved slot immediately before **every** registration attempt; never cache the
+proof. It binds the pair to the authenticated instance ID, not an origin, challenge,
+current receive-key possession at the server, or authority to update the directory.
+
+Check local, registration, recipient and embedded keys before use; recompute IDs. For
+all X25519 inputs including `enc`, require 32 bytes, bit 255 clear and little-endian
+`u < 2^255 - 19` before decoding. Reject error or all-zero output for a clamped probe
+with 32 copies of `08` and for actual DH. Never expose the probe. For pure RFC 8032
+Ed25519, require canonical decompression/recompression, non-small order **and** prime
+subgroup membership for both `A` and signature `R`. Require exactly 64 bytes `R || S`,
+little-endian `0 ≤ S < L`, and individual `verify_strict` for both transcripts.
+
+**Letters.** RFC 9180 Base, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM.
+`V = 01`, `P = 00 00 20 00 01 00 02`. `U` is the 16 bytes in printed hex order of a
+fresh lowercase, hyphenated RFC 9562 UUIDv4 (same `letter_id` on retry). Recipient
+`I_r, K_r` come from the checked local slot on open. For sender `J, K_s`:
+
+```text
+T = V || P || LP(I_r) || K_r || U
+signed = D("avibe-mail:letter:v1") || kind || LP(J) || K_s || T || H(content)
+sig = Ed25519.Sign(sender_signing_seed, signed)
+01: V || 01 || LP(J) || X_s || A_s || LP(content) || sig
+02: V || 02 || LP(J) ||        A_s || LP(content) || sig
+```
+
+- `01`: only the slot's own instance may seal, `J != I_r`, `K_s` as above. Content
+  1–49,152 bytes; unpadded length `m = 138 + len(J) + len(content)`.
+- `02`: open only. `J = smtp.avibe.email`, no `X_s` or placeholder,
+  `K_s = H(D("avibe-mail:gateway-key:v1") || A_s)`. Content 1–1,048,576 bytes;
+  `m = 122 + len(content)`. A signature alone does not authorize the gateway.
+
+Append zeros to exactly `f = 4096` if `m ≤ 4096`, `16384` if `4096 < m ≤ 16384`, else
+`65536 × ceil(m / 65536)`. Seal once at sequence zero with fresh encapsulation, ASCII
+info `avibe-mail:seal:v1` **without NUL**, and `aad = D("avibe-mail:aad:v1") || T`.
+Wire `enc || ct` is `32 + f + 16` bytes including tag (max 65,584 or 1,114,160).
+Bound sizes before allocation. Authenticate before parsing, require the smallest bucket
+and all-zero remainder, and verify the sender signature before releasing any content.
+See [the shared synthetic known answers and rejection cases](../tests/vectors/mail_v1.json).
+
+**Limits.** The relay sees routing, lengths and timing. First contact trusts the directory;
+a malicious directory can substitute keys then. Pin thereafter; changes need owner
+confirmation. The service sees plaintext and may store admitted mail. Keep held mail
+sealed; no Agent, Bot, grant, browser or `sys.*` operation can request the opener through
+Avibe. Only separately authorized mailbox reads may disclose content to a Bot. Never log
+bodies or helper payloads. No defense against hostile same-UID code, root plus slot theft,
+inherited mailbox data or full-state rollback. No forward secrecy or cryptographic recall.
+Replacing a slot makes old sealed mail unreadable; settle holds or obtain consent first.
+
 ---
 
 ## 11. Memory hygiene — why Rust, and the honest residuals
@@ -551,7 +631,7 @@ These are starting recommendations, not frozen choices — items #2 (envelope) a
 
 ### Minimal interface
 
-For **User Vault** there is no `decrypt → plaintext` verb. A user value may be delivered or used to sign, never returned by avault to its caller. The separate runtime-credential contract is below (§10.1).
+For **User Vault** there is no `decrypt → plaintext` verb. A user value may be delivered or used to sign, never returned by avault to its caller. The separate runtime-credential (§10.1) and mail (§10.3) contracts are below.
 
 | Verb | Input | Output | Purpose |
 |---|---|---|---|
@@ -1384,6 +1464,43 @@ Keychain denial is instead a **frame** failure, with no partial plaintext; in pa
 `keychain_authorization_required` retains its existing code and authorize hint. No grant,
 shared token, or interactive unlock is added to either system RPC.
 
+### Mail transport (contract; CLI implementation in the companion CLI PR)
+
+`mail provision|attest|seal|open` is one-shot only, with the closed request and result schemas below. `open` returns content only to the local mail consumer. For `open`, exit 0 requires inspecting `status`; the other verbs return exactly their listed result or fail, never `rejected`. An `open` result of `rejected` has no payload. Exit 77 means Keychain authorization required, 70 other helper failure. A failed, incomplete or unrecognized response is never evidence against a letter.
+
+One UTF-8 JSON object each way over private pipes, exact fields, compact output without
+newline. Caps include framing, per pipe. No payload in argv, environment or files. Strings
+unless shown otherwise. `Slot = {backend_origin,instance_id,seal_key,sign_key,key_id,sealed_slot}`;
+`Recipient = {instance_id,seal_key,sign_key,key_id}`. Binary fields including `content` use
+§10.3 encoding. No socket, grant, generic opener or plaintext fallback.
+
+| Verb | stdin | stdout on completion | Cap (bytes) |
+|---|---|---|---:|
+| `provision` | `{backend_origin,instance_id}` | fresh `Slot` without proof | 4,096 |
+| `attest` | `{slot:Slot}` | `{proof}` | 4,096 |
+| `seal` | `{slot:Slot,recipient:Recipient,letter_id,content}` | `{sealed}` | 98,304 |
+| `open` | `{slot:Slot,letter:{letter_id,sealed}}` or `{slot:Slot,letter:null}` | one result below | 1,572,864 |
+
+```json
+{"status":"opened","kind":1,"sender_id":"<J>","sender_seal_key":"<X_s>","sender_sign_key":"<A_s>","sender_key_id":"<K_s>","content":"<content>"}
+{"status":"opened","kind":2,"sender_id":"smtp.avibe.email","sender_seal_key":null,"sender_sign_key":"<A_s>","sender_key_id":"<K_s>","content":"<content>"}
+{"status":"rejected"}
+```
+
+Reject `file-passphrase` before reading stdin. Only `provision` may create a master.
+Authenticate the local request and slot before interpreting `letter`. Missing, extra,
+duplicate or trailing local values, invalid slot, cap or helper failures give no result:
+empty stdout and no input-derived diagnostics. Only after slot success, **all** letter
+errors, including null, malformed or duplicate inner fields, give 0 and `rejected` with
+no stderr. Wipe owned private material, transient plaintext and encoded buffers.
+
+Before calling `open`, Avibe must match the complete pulled row and lease to the requested
+and active key ID; uncertainty means no call, ACK or refusal. For a matched row send only
+an exact UUID and a single string `sealed` of 1–1,485,547 ASCII base64url characters,
+otherwise `letter:null`; never forward raw relay JSON. Recheck pairing, owner, slot,
+addressing and lease before release or disposition. Keep sealed on helper failure; discard
+partial output, reap even after a broken pipe, and preserve an observed exit 77.
+
 ### Transport
 
 Two modes, the same integration touchpoints as `askill`. **Neither channel returns User Vault plaintext or custody keys.**
@@ -1659,7 +1776,7 @@ Response `result` has `{ "code", "period", "remaining_seconds", "expires_at_unix
 
 ### Where avault's own keys live (esp. Linux without a Keychain)
 
-- **The X25519 receiver keypair is ephemeral and in-memory.** It is only used to open blind boxes, so it is generated at agent start (or per CLI invocation) and **never written to disk**. The public key is published on demand; the protected tier pins/attests the *current* public key (re-pin on agent restart). This leaves **only the master key** needing durable secure storage.
+- **The resident blind-box X25519 receiver is ephemeral and in-memory.** Generated at agent start, it is never written to disk. The protected tier pins/attests the current public key (re-pin on agent restart). Browser and mail identities (§§10.2–10.3) instead persist as separate opaque, machine-rooted records; only the master needs durable secure key storage.
 - **Master-key store on macOS:** default `auto` uses Keychain generic-password storage for the standard-tier master key when available, but preserves existing file-store keys and only uses the file-store floor when that file key already exists. It deliberately does not attach Touch ID / user-presence access-control flags because standard-tier secrets must be usable by unattended agents. Background access never shows Keychain UI; see Keychain authorization below.
 - **Master-key store on Linux (strongest available wins, once implemented):**
   - **TPM 2.0** (present on most Linux hosts) — seal the master key to the TPM; the wrapping key never leaves the chip, optionally bound to PCRs/policy. This is the Linux analog of Keychain/Secure Enclave.
@@ -1788,7 +1905,7 @@ are permanent: changing either makes every approval stale.
 - **Other users / remote: refused.** The socket is `0600`, owned by the service user; `avault` checks the kernel-supplied peer **uid** (`SO_PEERCRED`/`LOCAL_PEERCRED`, unforgeable) and accepts only its own uid. There is no network listener. The P1 CLI is `fork`/`exec`-ed directly by the daemon, so there is no "someone else connects" surface at all.
 - **Another program running as the *same* user: can call avault — by design.** The standard tier's boundary *is* the OS account: an attacker already running as your uid can read the file-store master key, `ptrace` the daemon, etc. — so refusing same-uid callers would be security theater.
 - **Why same-uid is still acceptable — three backstops + one root answer:**
-  1. **Narrow User Vault interface** — even a same-uid caller cannot use `system unseal` on User Vault ciphertext; only the distinct runtime-credential domain returns plaintext.
+  1. **Narrow User Vault interface** — neither `system unseal` nor `mail open` accepts User Vault ciphertext. They return only their own domain's runtime credential or verified letter, respectively.
   2. **Full audit** — every call is recorded.
   3. **Hardware non-extractability** — with TPM/SE the key can't be exfiltrated; an attacker can at most *coerce a use* (which is audited), not steal the key.
   4. **Root answer = the protected tier** — `avault` has no VMK and cannot decrypt without a browser-released DEK, so for high-value secrets "who can call avault" stops mattering; the cryptography enforces it.
