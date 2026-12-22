@@ -1,0 +1,96 @@
+name: macOS Keychain Release Upgrade Continuity
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_version:
+        description: "Published release version that creates the Keychain master key"
+        required: false
+        default: "0.1.20"
+      to_version:
+        description: "Published release version that reads the Keychain master key"
+        required: false
+        default: "0.1.21"
+  pull_request:
+    paths:
+      - "tests/macos-keychain-release-upgrade.sh"
+      - ".github/workflows/macos-keychain-upgrade.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  keychain-upgrade:
+    name: Keychain upgrade ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+          - target: macos-x64
+            os: macos-15-intel
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Download and verify published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_VERSION: ${{ inputs.from_version || '0.1.20' }}
+          TO_VERSION: ${{ inputs.to_version || '0.1.21' }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/released-avault"
+          mkdir -p "$out"
+          fetch_release() {
+            local ver="$1"
+            local dir="$out/$ver"
+            local asset="avault-${ver}-${TARGET}.tar.gz"
+            mkdir -p "$dir"
+            gh release download "v${ver}" \
+              --repo avibe-bot/avault \
+              --pattern "$asset" \
+              --pattern "${asset}.sha256" \
+              --pattern "manifest.json" \
+              --dir "$dir"
+            python3 - "$dir" "$ver" "$TARGET" "$asset" <<'PY'
+          import hashlib, json, sys, tarfile
+          from pathlib import Path
+
+          d = Path(sys.argv[1])
+          ver, target, asset = sys.argv[2], sys.argv[3], sys.argv[4]
+          manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+          m_sha = manifest["versions"][ver][target]["sha256"]
+          s_sha = (d / f"{asset}.sha256").read_text(encoding="utf-8").split()[0]
+          raw = (d / asset).read_bytes()
+          a_sha = hashlib.sha256(raw).hexdigest()
+          assert a_sha == m_sha == s_sha, f"digest mismatch for {ver}/{target}"
+          with tarfile.open(d / asset, "r:gz") as tf:
+              members = tf.getmembers()
+              assert len(members) == 1 and members[0].name == "avault" and members[0].isfile()
+              b = tf.extractfile(members[0]).read()
+          p = d / "avault"
+          p.write_bytes(b)
+          p.chmod(0o755)
+          print(f"verified {ver}/{target}: archive={a_sha} ({len(raw)} B) binary={hashlib.sha256(b).hexdigest()} ({len(b)} B)")
+          PY
+          }
+          fetch_release "$FROM_VERSION"
+          fetch_release "$TO_VERSION"
+
+      - name: Verify Keychain upgrade continuity without prompt or exit 77
+        env:
+          FROM_VERSION: ${{ inputs.from_version || '0.1.20' }}
+          TO_VERSION: ${{ inputs.to_version || '0.1.21' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x tests/macos-keychain-release-upgrade.sh
+          tests/macos-keychain-release-upgrade.sh \
+            "$RUNNER_TEMP/released-avault/${FROM_VERSION}/avault" "$FROM_VERSION" \
+            "$RUNNER_TEMP/released-avault/${TO_VERSION}/avault" "$TO_VERSION"
