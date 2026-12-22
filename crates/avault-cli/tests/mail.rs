@@ -35,7 +35,9 @@ fn uuid() -> &'static str {
     text(&vectors()["letters"][0]["letter_id"])
 }
 fn slot(name: &str) -> &'static Value {
-    &vectors()[name]["slot"]
+    let value = &vectors()[name]["slot"];
+    assert!(value.is_object(), "missing vector slot {name:?}");
+    value
 }
 fn recipient(s: &Value) -> Value {
     json!({"instance_id":s["instance_id"],"seal_key":s["seal_key"],"sign_key":s["sign_key"],"key_id":s["key_id"]})
@@ -711,10 +713,34 @@ fn agent_has_no_mail_rpc() {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    for op in VERBS {
-        let request =
-            serde_json::to_vec(&json!({"type":"mail","verb":op,"request":binding(CANARY)}))
-                .unwrap();
+    let mut frames = Vec::new();
+    let sealed_letter = &vectors()["letters"][0]["sealed"];
+    assert!(sealed_letter.is_string());
+    let realistic = [
+        ("provision", binding(CANARY)),
+        ("attest", json!({"slot":slot("sender")})),
+        (
+            "seal",
+            seal_request(slot("sender"), slot("recipient"), b"agent-must-reject"),
+        ),
+        (
+            "open",
+            open_request(slot("recipient"), &letter(sealed_letter)),
+        ),
+    ];
+    for (op, payload) in realistic {
+        for tag in [format!("mail.{op}"), format!("mail_{op}")] {
+            let mut flat = payload.clone();
+            flat.as_object_mut()
+                .unwrap()
+                .insert("type".to_string(), json!(tag));
+            frames.push(flat);
+            frames.push(json!({"type":tag,"request":payload}));
+        }
+        frames.push(json!({"type":"mail","verb":op,"request":payload}));
+    }
+    for frame in frames {
+        let request = serde_json::to_vec(&frame).unwrap();
         stream
             .write_all(&(request.len() as u32).to_be_bytes())
             .unwrap();
@@ -727,7 +753,8 @@ fn agent_has_no_mail_rpc() {
         stream.read_exact(&mut response).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&response).unwrap(),
-            json!({"ok":false,"error":"agent frame JSON is invalid"})
+            json!({"ok":false,"error":"agent frame JSON is invalid"}),
+            "agent unexpectedly accepted {frame}"
         );
     }
     assert!(!home.master_path().exists());
