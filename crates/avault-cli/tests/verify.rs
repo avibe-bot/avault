@@ -3,7 +3,6 @@
 //! Unlike `cli.rs`, these tests run on every platform: `verify` has no store or socket.
 
 use serde_json::json;
-use std::io::Write;
 use std::process::{Command, Stdio};
 
 const SCHEME: &str = "ecdsa-secp256k1-der";
@@ -35,6 +34,9 @@ struct Outcome {
     stderr: String,
 }
 
+#[path = "support/stdin.rs"]
+mod stdin_support;
+
 fn run(mut command: Command, stdin: &[u8]) -> Outcome {
     let mut child = command
         .stdin(Stdio::piped())
@@ -43,7 +45,7 @@ fn run(mut command: Command, stdin: &[u8]) -> Outcome {
         .spawn()
         .unwrap();
     // A request over the size cap is not read to the end, so the pipe may close early.
-    let _ = child.stdin.take().unwrap().write_all(stdin);
+    stdin_support::write_stdin_allowing_early_exit(&mut child, stdin);
     let output = child.wait_with_output().unwrap();
     Outcome {
         status: output.status.code(),

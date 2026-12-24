@@ -14,6 +14,9 @@ use std::{
 const TOTP_SEED_B32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const TOTP_URI_SHA256: &str = "otpauth://totp/GitHub:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256&digits=8&period=30";
 
+#[path = "support/stdin.rs"]
+mod stdin_support;
+
 fn run(home: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_avault"))
         .args(["--store", "file"])
@@ -24,7 +27,7 @@ fn run(home: &Path, args: &[&str], input: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
+    stdin_support::write_stdin_allowing_early_exit(&mut child, input);
     child.wait_with_output().unwrap()
 }
 
