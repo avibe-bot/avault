@@ -4,9 +4,8 @@
 use avault_core::{generate_totp_at, TotpSpec};
 use serde_json::{json, Value};
 #[cfg(unix)]
-use std::fs;
+use std::{fs, io::Write};
 use std::{
-    io::Write,
     path::Path,
     process::{Command, Output, Stdio},
 };
