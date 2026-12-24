@@ -2,8 +2,10 @@
 
 use base64::Engine;
 use serde_json::{json, Value};
-use std::io::Write;
 use std::process::{Command, Output, Stdio};
+
+#[path = "support/stdin.rs"]
+mod stdin_support;
 
 const NAME: &str = "TEST_CHANNEL_KEY";
 const SCHEME: &str = "ecdsa-secp256k1-der";
@@ -59,7 +61,7 @@ impl Sandbox {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
+        stdin_support::write_stdin_allowing_early_exit(&mut child, input);
         child.wait_with_output().unwrap()
     }
 
@@ -687,4 +689,32 @@ fn hd_seed_type_and_derivation_mismatches_fail_without_signing() {
     assert_eq!(legacy_with_derivation.status.code(), Some(70));
     assert!(String::from_utf8_lossy(&legacy_with_derivation.stderr)
         .contains("legacy keypairs do not accept derivation"));
+}
+
+#[test]
+fn stdin_helper_allows_broken_pipe_and_propagates_other_errors() {
+    use std::io::{self, Write};
+
+    struct FailingWriter(io::ErrorKind);
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "simulated write failure"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    assert!(stdin_support::write_all_allowing_broken_pipe(
+        FailingWriter(io::ErrorKind::BrokenPipe),
+        b"payload"
+    )
+    .is_ok());
+
+    let err = stdin_support::write_all_allowing_broken_pipe(
+        FailingWriter(io::ErrorKind::PermissionDenied),
+        b"payload",
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 }

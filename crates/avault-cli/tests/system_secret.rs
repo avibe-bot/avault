@@ -1,12 +1,14 @@
 //! The system subcommands are cross-platform. Only use a new test-owned file store.
 use serde_json::{json, Value};
 use std::{
-    io::Write,
     path::Path,
     process::{Command, Output, Stdio},
 };
 
 const KEY: &str = "sys.im.example.default.api_key";
+#[path = "support/stdin.rs"]
+mod stdin_support;
+
 fn run(home: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_avault"))
         .args(["--store", "file"])
@@ -17,7 +19,7 @@ fn run(home: &Path, args: &[&str], input: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
+    stdin_support::write_stdin_allowing_early_exit(&mut child, input);
     child.wait_with_output().unwrap()
 }
 fn failed(out: Output) {

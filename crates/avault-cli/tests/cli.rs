@@ -4802,6 +4802,9 @@ fn solana_keypair_generation_import_and_exact_message_signing() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("--message-hex"));
 }
 
+#[path = "support/stdin.rs"]
+mod stdin_support;
+
 fn solana_cli_input(home: &std::path::Path, args: &[&str], input: &[u8]) -> std::process::Output {
     let mut child = avault()
         .args(args)
@@ -4811,7 +4814,7 @@ fn solana_cli_input(home: &std::path::Path, args: &[&str], input: &[u8]) -> std:
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
+    stdin_support::write_stdin_allowing_early_exit(&mut child, input);
     child.wait_with_output().unwrap()
 }
 

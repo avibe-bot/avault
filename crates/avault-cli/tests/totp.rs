@@ -4,15 +4,17 @@
 use avault_core::{generate_totp_at, TotpSpec};
 use serde_json::{json, Value};
 #[cfg(unix)]
-use std::fs;
+use std::{fs, io::Write};
 use std::{
-    io::Write,
     path::Path,
     process::{Command, Output, Stdio},
 };
 
 const TOTP_SEED_B32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const TOTP_URI_SHA256: &str = "otpauth://totp/GitHub:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256&digits=8&period=30";
+
+#[path = "support/stdin.rs"]
+mod stdin_support;
 
 fn run(home: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_avault"))
@@ -24,7 +26,7 @@ fn run(home: &Path, args: &[&str], input: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
+    stdin_support::write_stdin_allowing_early_exit(&mut child, input);
     child.wait_with_output().unwrap()
 }
 
