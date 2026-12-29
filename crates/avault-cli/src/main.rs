@@ -108,6 +108,8 @@ USAGE:
     avault mail attest
     avault mail seal
     avault mail open
+    avault mail seal-piece
+    avault mail open-piece
     avault generate-secret --name NAME --type password --length N [--no-digits] [--no-symbols] [--no-lookalikes]
     avault generate-secret --name NAME --type hex|base64 --bytes N
     avault deliver run --name NAME --env VAR [--envelope-file PATH] -- COMMAND [ARGS...]

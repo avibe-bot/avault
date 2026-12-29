@@ -254,14 +254,18 @@ impl Recipient {
     }
 
     fn transcript(&self, letter_id: &str) -> Option<Vec<u8>> {
-        let uuid = letter_id_bytes(letter_id)?;
-        let mut t = vec![VERSION];
-        t.extend_from_slice(SUITE);
-        push_lp(&mut t, self.instance_id.as_bytes());
-        t.extend_from_slice(&self.key_id);
-        t.extend_from_slice(&uuid);
-        Some(t)
+        transcript(&self.instance_id, &self.key_id, letter_id)
     }
+}
+
+fn transcript(id: &str, key: &Key, letter_id: &str) -> Option<Vec<u8>> {
+    let uuid = letter_id_bytes(letter_id)?;
+    let mut t = vec![VERSION];
+    t.extend_from_slice(SUITE);
+    push_lp(&mut t, id.as_bytes());
+    t.extend_from_slice(key);
+    t.extend_from_slice(&uuid);
+    Some(t)
 }
 
 /// Check the public pair, fingerprint and registration proof for the authenticated ID.
@@ -597,6 +601,9 @@ fn parse_frame(frame: &[u8], recipient_id: &str, t: &[u8]) -> Option<OpenedLette
         content: Zeroizing::new(content.to_vec()),
     })
 }
+
+mod piece;
+pub use piece::*;
 
 #[cfg(test)]
 mod tests;

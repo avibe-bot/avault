@@ -380,7 +380,7 @@ with an old backup can be prevented locally.
 
 ### 10.3 Mail identity
 
-A letter is not a Vault secret. The local Avibe mail service is the consuming principal of one-shot `mail open`. Only an authenticated mail slot and a correctly signed letter addressed to it can return content to that service. This is not sender trust, a grant, Agent delivery, `system unseal` or a general decryption or signing facility. No private key is returned. Admission, directory continuity and mailbox access belong to Avibe. The machine-rooted OS-account boundary and its same-UID limits apply.
+A letter is not a Vault secret. The local Avibe mail service is the consuming principal of one-shot `mail open` and `mail open-piece`. Only an authenticated mail slot and a correctly signed letter or peer piece addressed to it can return content to that service. This is not sender trust, a grant, Agent delivery, `system unseal` or a general decryption or signing facility. No private key is returned. Admission, directory continuity and mailbox access belong to Avibe. The machine-rooted OS-account boundary and its same-UID limits apply.
 
 **Encoding and binding.** `LP(b) = u32be(len(b)) || b`, `D(s) = ASCII(s) || 00`, `H = SHA-256`.
 Numbers in byte layouts are hex. Use decoded bytes throughout. JSON binary strings are
@@ -448,6 +448,42 @@ Wire `enc || ct` is `32 + f + 16` bytes including tag (max 65,584 or 1,114,160).
 Bound sizes before allocation. Authenticate before parsing, require the smallest bucket
 and all-zero remainder, and verify the sender signature before releasing any content.
 See [the shared synthetic known answers and rejection cases](../tests/vectors/mail_v1.json).
+
+**File pieces.** Each piece gets a fresh Base encapsulation, including on retry. Use
+`V, P, U, T` and the key checks above. There is no file key. The sender is always an
+instance, with `J, X_s, A_s, K_s` from its authenticated slot.
+
+- `03`: peer recipient, `I_r != J`, `K_r = H(D("avibe-mail:key:v1") || X_r || A_r)`.
+  `open-piece` accepts only this kind; derive `I_r, K_r` from the authenticated local slot.
+- `04`: seal only to `I_r = smtp.avibe.email`. Avibe supplies the pinned X25519 `X_gw`
+  (not the gateway signing key). Check `X_gw` and require its supplied fingerprint to
+  equal `K_r = H(D("avibe-mail:gateway-seal-key:v1") || X_gw)`. Only the server opens
+  this kind and it must match the sender's current registered pair.
+
+```text
+M = file_sha256 || u32be(piece_index) || u32be(piece_count) || u64be(file_len)
+info = ASCII("avibe-mail:piece-seal:v1")                         (no NUL)
+aad = D("avibe-mail:piece-aad:v1") || kind || T || M
+signed = D("avibe-mail:piece:v1") || kind || LP(J) || K_s || T || M || H(piece)
+frame = V || kind || LP(J) || X_s || A_s || M || LP(piece) || Ed25519.Sign(a_s, signed) || zeros
+```
+
+`M` here is 48 bytes of metadata, not the machine master. Both directions enforce
+`0 ≤ file_len ≤ 2,000,000,000`, `C = 16,777,216`, `piece_count = max(1, ceil(file_len / C))`,
+`0 ≤ piece_index < piece_count` and `len(piece) = min(C, file_len - piece_index × C)`.
+For one piece require `H(piece) = file_sha256`, including the empty file. For multiple
+pieces Avibe must verify the whole file's length and digest after assembly. Before
+accepting any piece it must also compare the returned sender ID and both keys with
+those that signed the naming letter. A valid signature alone does not establish this.
+
+Unpadded length `m = 186 + len(J) + len(piece)`. Pad to exactly
+`f = 65,536 × ceil((314 + len(piece)) / 65,536)` even for a short ID. Thus the wire
+`enc || ciphertext || tag` is `32 + f + 16` bytes independent of sender length:
+65,584 for an empty file and 16,842,800 for a full piece. Use one wiping allocation;
+check exact wire length and `enc` before opening in place. Verify the authenticated
+frame, expected metadata, length, zero padding and strict signature before returning
+any bytes. Letters and pieces are separate at info, AAD and signature layers.
+See [the shared piece vectors](../tests/vectors/mail_piece_v1.json).
 
 **Limits.** The relay sees routing, lengths and timing. First contact trusts the directory;
 a malicious directory can substitute keys then. Pin thereafter; changes need owner
@@ -1501,11 +1537,38 @@ otherwise `letter:null`; never forward raw relay JSON. Recheck pairing, owner, s
 addressing and lease before release or disposition. Keep sealed on helper failure; discard
 partial output, reap even after a broken pipe, and preserve an observed exit 77.
 
+**Binary piece pipes.** `mail seal-piece` and `mail open-piece` are also one-shot,
+headless and require an existing master. No path arguments or payload files. Each
+pipe contains `u32be(header_json_len) || header_json || raw_bytes` ending at EOF.
+The header is one closed UTF-8 JSON object, 2–4,096 bytes inclusive. Use the same
+`Slot`, `Recipient` and canonical binary strings above; only the body is raw.
+Use integer JSON numbers for kind, index, count and length. Let `Piece` denote
+`{letter_id,file_sha256,piece_index,piece_count,file_len}`.
+
+- `seal-piece`: `{slot:Slot,kind:3,recipient:Recipient,...Piece}` or
+  `{slot:Slot,kind:4,gateway:{seal_key,key_id},...Piece}` (all five fields at top
+  level; the unused destination must be absent), then exactly the expected piece,
+  at most 16,777,216 bytes. Reply `{"status":"sealed"}` then the sealed bytes.
+- `open-piece`: `{slot:Slot,piece:Piece}` then the sealed bytes (max 16,842,800).
+  Authenticate the slot before interpreting `piece`. As for letters, malformed
+  outer framing or local failure is not a refusal (77 for Keychain authorization,
+  70 otherwise). After authentication, invalid nested metadata, short, oversized,
+  extra or unverifiable wire bytes give exit 0 and `{"status":"rejected"}` with
+  no body. Success gives exit 0 and the kind-3 header below followed only by
+  the verified bytes. An opened empty file and a rejection differ by status.
+
+```json
+{"status":"opened","kind":3,"sender_id":"<J>","sender_seal_key":"<X_s>","sender_sign_key":"<A_s>","sender_key_id":"<K_s>"}
+```
+
+Avibe bounds the calls to one piece per process, 30 seconds and at most two
+concurrent processes. As for `open`, discard partial output on helper failure.
+
 ### Transport
 
 Two modes, the same integration touchpoints as `askill`. **Neither channel returns User Vault plaintext or custody keys.**
 
-- **P1 — CLI subprocess (askill-shaped).** Avibe spawns the `avault` binary. Control args via argv/JSON; **bulk blobs (blind boxes, ciphertext) via stdin** (kept out of argv so they don't show in `ps`); results via **stdout JSON**. The `run` child inherits stdio. One-shot: use the key, zeroize, exit.
+- **P1 — CLI subprocess (askill-shaped).** Avibe spawns the `avault` binary. Control args via argv/JSON; **bulk blobs (blind boxes, ciphertext) via stdin** (kept out of argv so they don't show in `ps`); results via **stdout JSON** (length-prefixed header and raw body for mail pieces). The `run` child inherits stdio. One-shot: use the key, zeroize, exit.
 - **P2 — resident agent (unix socket).** `avault agent` listens on `~/.avibe/run/avault.sock` (0600) and exchanges **length-prefixed JSON frames**. Authorization is **`SO_PEERCRED` (Linux) / `LOCAL_PEERCRED` (macOS)**: `avault` reads the connecting peer's uid/pid to confirm it is the same-user Avibe daemon — **no shared token**, so no decrypt-authorizing secret is re-introduced into Python. The agent is resident so it can hold the grant DEK-cache and act as the signing oracle (keys held across calls).
 - **Protected `deliver_run` child lifetime:** each resident-agent `deliver_run` helper runs in its own Unix process group (`setpgid(0, 0)`). While waiting for the child, the agent monitors for full client socket close (callers must close the `avault.sock` descriptor to cancel; a write-half-closed caller that calls `shutdown(Write)` while still waiting to read its reply is preserved) and for agent shutdown. When the caller closes its socket (Ctrl-C, `SIGINT`/`SIGTERM`, timeout, terminal close, or crash) or the agent shuts down, the agent cancels the entire child process group with `SIGINT`, then `SIGTERM` (1 s grace), then `SIGKILL` (1 s grace) while holding the leader unreaped so the PGID cannot be recycled and stubborn descendants are also terminated, then reaps the leader and frees the worker slot. A long-running child whose caller or terminal closes is therefore ended too — a protected run's delivered secret lives only as long as its caller.
 
@@ -1905,7 +1968,7 @@ are permanent: changing either makes every approval stale.
 - **Other users / remote: refused.** The socket is `0600`, owned by the service user; `avault` checks the kernel-supplied peer **uid** (`SO_PEERCRED`/`LOCAL_PEERCRED`, unforgeable) and accepts only its own uid. There is no network listener. The P1 CLI is `fork`/`exec`-ed directly by the daemon, so there is no "someone else connects" surface at all.
 - **Another program running as the *same* user: can call avault — by design.** The standard tier's boundary *is* the OS account: an attacker already running as your uid can read the file-store master key, `ptrace` the daemon, etc. — so refusing same-uid callers would be security theater.
 - **Why same-uid is still acceptable — three backstops + one root answer:**
-  1. **Narrow User Vault interface** — neither `system unseal` nor `mail open` accepts User Vault ciphertext. They return only their own domain's runtime credential or verified letter, respectively.
+  1. **Narrow User Vault interface** — neither `system unseal` nor the mail openers accept User Vault ciphertext. They return only their own domain's runtime credential or verified mail, respectively.
   2. **Full audit** — every call is recorded.
   3. **Hardware non-extractability** — with TPM/SE the key can't be exfiltrated; an attacker can at most *coerce a use* (which is audited), not steal the key.
   4. **Root answer = the protected tier** — `avault` has no VMK and cannot decrypt without a browser-released DEK, so for high-value secrets "who can call avault" stops mattering; the cryptography enforces it.

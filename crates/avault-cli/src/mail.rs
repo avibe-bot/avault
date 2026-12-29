@@ -1,5 +1,7 @@
 //! One-shot mail custody (DESIGN §10.3). No agent RPC. Only the nested letter
-//! can produce a completed rejection, and only after local custody succeeds.
+//! or piece can produce a rejection, and only after local custody succeeds.
+
+mod piece;
 
 use super::{
     decode_json_string_bytes_to_cap, load_existing_master_from_unlock,
@@ -222,16 +224,25 @@ fn execute(args: &[OsString], config: &CliConfig) -> Result<()> {
         anyhow::bail!("expected one mail verb")
     };
     let verb = verb.to_str().context("invalid mail verb")?;
+    ensure!(
+        config.store != StoreSelection::FilePassphrase,
+        "headless store required"
+    );
+    if matches!(verb, "seal-piece" | "open-piece") {
+        let unlock = read_store_unlock(config, &mut io::empty())?;
+        return piece::execute(
+            verb,
+            unbuffered(io::stdin())?,
+            unbuffered(io::stdout())?,
+            || load_existing_master_from_unlock(&unlock),
+        );
+    }
     let cap = match verb {
         "provision" | "attest" => SLOT_CAP,
         "seal" => SEAL_CAP,
         "open" => OPEN_CAP,
         _ => anyhow::bail!("unknown mail verb"),
     };
-    ensure!(
-        config.store != StoreSelection::FilePassphrase,
-        "headless store required"
-    );
     let unlock = read_store_unlock(config, &mut io::empty())?;
     let input = read_zeroizing_to_cap(unbuffered(io::stdin())?, cap)?;
     std::str::from_utf8(&input)?;
@@ -356,6 +367,28 @@ mod tests {
         let untyped = public_error(anyhow!("keychain_authorization_required").context("canary"));
         assert_eq!(crate::error_exit_status(&untyped), 70);
         assert_eq!(format!("{untyped:#}"), "mail operation failed");
+    }
+
+    #[test]
+    fn keychain_denial_precedes_piece_rejection() {
+        let v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../tests/vectors/mail_v1.json")).unwrap();
+        let header = serde_json::json!({"slot":v["recipient"]["slot"], "piece":null}).to_string();
+        let mut input = (header.len() as u32).to_be_bytes().to_vec();
+        input.extend_from_slice(header.as_bytes());
+        let mut out = Vec::new();
+        let error = piece::execute("open-piece", input.as_slice(), &mut out, || {
+            Err(anyhow!(avault_store::KeychainAuthorizationRequired))
+        })
+        .unwrap_err();
+        assert_eq!(crate::error_exit_status(&public_error(error)), 77);
+        assert!(out.is_empty());
+        let master = mail::decode(v["recipient"]["master"].as_str().unwrap(), 32).unwrap();
+        piece::execute("open-piece", input.as_slice(), &mut out, || {
+            avault_store::MasterKey::from_bytes(master.as_slice().try_into().unwrap())
+        })
+        .unwrap();
+        assert_eq!(out, b"\x00\x00\x00\x15{\"status\":\"rejected\"}");
     }
 
     #[test]
