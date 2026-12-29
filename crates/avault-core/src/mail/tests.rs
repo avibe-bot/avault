@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use std::sync::OnceLock;
 
 const FILE: &[u8] = include_bytes!("../../../../tests/vectors/mail_v1.json");
+const PIECES: &[u8] = include_bytes!("../../../../tests/vectors/mail_piece_v1.json");
+
+mod pieces;
 
 fn vectors() -> &'static Value {
     static DATA: OnceLock<Value> = OnceLock::new();
@@ -92,6 +95,11 @@ fn pinned_file_and_canonical_inputs() {
         digest(source.as_bytes()),
         "91a98fc2a95e90f904d083c0daaa9aa0a07b746a5e81c95933d9976c16421258"
     );
+    let pieces = std::str::from_utf8(PIECES).unwrap().replace("\r\n", "\n");
+    assert_eq!(
+        digest(pieces.as_bytes()),
+        "54514885dbb6db2c4e3942f2e4329c1da19e56177d8ec701a5561d7c102f613a"
+    );
     let v = &vectors()["validators"];
     for (set, expected) in [("valid", true), ("invalid", false)] {
         for x in list(&v["instance_id"][set]) {
@@ -167,6 +175,7 @@ fn corrupt_local_state_precedes_even_a_null_or_malformed_letter() {
             "interpreted untrusted letter before slot success"
         ))
         .is_err());
+        assert!(open_piece(&m, &s, || panic!("interpreted piece before slot success")).is_err());
         assert!(seal(&m, &s, &fixture("sender").1.identity, id(), b"a").is_err());
     }
     let (m, s) = fixture("recipient");

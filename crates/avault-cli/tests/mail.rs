@@ -14,7 +14,17 @@ use std::{
 
 const CANARY: &str = "DO_NOT_ECHO_MAIL_519e5a7d";
 const REJECTED: &[u8] = br#"{"status":"rejected"}"#;
-const VERBS: [&str; 4] = ["provision", "attest", "seal", "open"];
+#[path = "mail/pieces.rs"]
+mod pieces;
+
+const VERBS: [&str; 6] = [
+    "provision",
+    "attest",
+    "seal",
+    "open",
+    "seal-piece",
+    "open-piece",
+];
 
 fn vectors() -> &'static Value {
     static V: OnceLock<Value> = OnceLock::new();

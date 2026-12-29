@@ -15,8 +15,8 @@ whole reason to exist is to keep keys and plaintext out of the Python agent runt
 > User Vault verbs never return plaintext or custody keys. Only `system unseal` may return
 > Avibe's own `sys.*` credential to its runtime, using a separate authenticated domain
 > (DESIGN §10.1); never accept a User Vault envelope there.
-> One-shot `mail open` accepts only the authenticated mail format of DESIGN §10.3
-> and returns content to the mail service, never a Vault value or private key.
+> One-shot `mail open` and `mail open-piece` accept only their respective authenticated
+> formats of DESIGN §10.3 and return content to the mail service, never a Vault value or private key.
 
 ## 2. Architecture
 
@@ -59,6 +59,7 @@ digest, and must never select, unlock, or read a store.
 
 - **CLI (P1):** control via argv/JSON; bulk blobs (blind boxes, ciphertext) via **stdin**
   (keep them out of argv so they don't show in `ps`); results via **stdout** JSON.
+  `mail seal-piece|open-piece` use a length-prefixed JSON header and raw bytes both ways.
 - **Agent (P2):** unix socket `~/.avibe/run/avault.sock` (0600); length-prefixed JSON frames;
   authorize with `SO_PEERCRED` / `LOCAL_PEERCRED` (peer uid check) — **no shared token**.
 
