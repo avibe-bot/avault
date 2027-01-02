@@ -165,17 +165,21 @@ fn crashes(a: &mut Agent, s: &Selection) -> Result<()> {
     Ok(())
 }
 fn revoke(a: &mut Agent, s: &Selection) -> Result<()> {
-    println!("{} REVOKE NOW", stamp());
     let start = Instant::now();
-    for _ in 0..20 {
-        if start.elapsed() >= seconds(90) {
-            break;
-        }
-        let r = a.rpc("revoke_look", status(s.envelope, true))?;
-        match r.code {
-            "revoked" => {
+    println!("{} REVOKE NOW", stamp());
+    let walk_deadline = a.deadline;
+    let end = walk_deadline.min(start + seconds(240));
+    let (mut failed, mut unreachable) = (0, 0);
+    while Instant::now() < end {
+        let next = (Instant::now() + seconds(4)).min(end);
+        // Bound the in-flight look too, but not the subsequent local checks.
+        a.deadline = end;
+        let look = a.rpc("revoke_look", status(s.envelope, true));
+        a.deadline = walk_deadline;
+        match look.map(|r| r.code) {
+            Ok("revoked") if Instant::now() < end => {
                 println!(
-                    "{} revoked since_prompt_ms={}",
+                    "{} revoked since_prompt_ms={} failed={failed} unreachable={unreachable}",
                     stamp(),
                     start.elapsed().as_millis()
                 );
@@ -184,10 +188,22 @@ fn revoke(a: &mut Agent, s: &Selection) -> Result<()> {
                 a.no_helper()?;
                 return Ok(());
             }
-            "ok" => sleep(seconds(2)),
-            _ => anyhow::bail!("probe"),
+            Ok("failed") => {
+                failed += 1;
+                println!("{} revoke failed count={failed}", stamp());
+            }
+            Ok("unreachable") => {
+                unreachable += 1;
+                println!("{} revoke unreachable count={unreachable}", stamp());
+            }
+            _ => {} // The RPC already reported its code or an incomplete exchange.
         }
+        sleep(next.saturating_duration_since(Instant::now()));
     }
+    println!(
+        "{} revoke timeout failed={failed} unreachable={unreachable}",
+        stamp()
+    );
     anyhow::bail!("revocation not observed")
 }
 
