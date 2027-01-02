@@ -1726,10 +1726,25 @@ object on stdin and returns a single result frame as above (1 MiB each).
 Use `source.connect`, `source.list`, `source.item`, `source.status` and
 `source.forget`, plus `deliver.run`, `deliver.fetch` and `totp` with the same
 source inputs and delivery policy. Refuse `deliver.inject` with `not_to_file`.
-No raw `read` verb.
-Keep a run's command streams separate from its control result. No grant
-substitution: reject Protected inputs and grant ids here. Existing local-only
-paths do not change. `probe:false` authenticates locally, reports unknown
+No raw `read` verb. No grant substitution: reject Protected inputs and grant
+ids here. Existing local-only paths do not change.
+
+The JSON stream is delimited by EOF. For `deliver.run` the caller passes the
+write end of a separate, concurrently drained anonymous pipe in its explicit
+handle list (`AVAULT_SOURCE_RESULT`, decimal handle); only the control result
+goes there. The child inherits the command's normal stdout and stderr, not the
+control handle or stdin. Other exchanges return JSON on stdout. A private use
+wraps the ordinary request as `{"once":{"<source>":"<suffix>"},"request":{}}`.
+Only the service passes a lifetime handle (`AVAULT_OP_LIFETIME`); it cannot be
+used with `deliver.run`. Launch returns the new child's `pid` for exit tracking.
+An ensure result has `started:false` for an authenticated existing helper,
+otherwise `started:true`, `pid` and `once` (null for a shared launch).
+`source.forget` optionally takes the private `once` suffix with `source_id`.
+`source.challenge` takes `source_id` and `approval`, returning `public_key`,
+`fingerprint` and `protected_receiver` (standard base64); `source.connect`
+requires that last field in addition to the Unix inputs.
+
+`probe:false` authenticates locally, reports unknown
 observations and zero held values; `probe:true` reads a fresh version. Always
 read each selected item afresh, grouping fields of one item for one use only.
 Keep the vault binding, active-item, typed projection and TOTP checks above.
