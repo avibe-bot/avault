@@ -162,3 +162,83 @@ jobs:
 
       - name: Start the built helper
         run: build-support/op-helper-smoke.py "$RUNNER_TEMP/op-helper/linux-x64/avault-op"
+
+  packed-archive:
+    # What a release does with op-helper, here for Linux x64 on every pull request: the helper is
+    # built, avault is built with the helper's SHA-256, both are packed as the release packs them,
+    # and the archive, unpacked afresh, is checked as the release checks it.
+    name: packed archive
+    runs-on: ubuntu-latest
+    env:
+      GO_VERSION: "1.27.5"
+      GO_LINUX_AMD64_SHA256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux TPM build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf \
+            autoconf-archive \
+            automake \
+            build-essential \
+            git \
+            libcurl4-openssl-dev \
+            libjson-c-dev \
+            libltdl-dev \
+            libusb-1.0-0-dev \
+            libssl-dev \
+            libtool \
+            libzstd-dev \
+            pkg-config \
+            uuid-dev \
+            zlib1g-dev
+
+      - name: Install the pinned Go toolchain
+        run: |
+          build-support/install-go.sh "$GO_VERSION" "$GO_LINUX_AMD64_SHA256" "$RUNNER_TEMP/go-root"
+          echo "$RUNNER_TEMP/go-root/go/bin" >> "$GITHUB_PATH"
+
+      - name: Build op-helper
+        run: build-support/build-op-helper.sh "$RUNNER_TEMP/op-helper"
+
+      - name: Build avault with the helper's sum
+        run: |
+          set -euo pipefail
+          sum="$(cut -d' ' -f1 "$RUNNER_TEMP/op-helper/linux-x64/avault-op.sha256")"
+          echo "OP_HELPER_FILE=avault-op-${sum:0:12}" >> "$GITHUB_ENV"
+          AVAULT_OP_HELPER_SHA256="$sum" cargo build --locked --release --bin avault
+
+      - name: Pack as the release packs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/packed"
+          cp target/release/avault "$RUNNER_TEMP/packed/avault"
+          cp "$RUNNER_TEMP/op-helper/linux-x64/avault-op" "$RUNNER_TEMP/packed/$OP_HELPER_FILE"
+          chmod 755 "$RUNNER_TEMP/packed/$OP_HELPER_FILE"
+          tar -C "$RUNNER_TEMP/packed" -czf "$RUNNER_TEMP/avault-linux-x64.tar.gz" avault "$OP_HELPER_FILE"
+
+      - name: Check the packed archive once more
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -C "$RUNNER_TEMP/unpacked" -xzf "$RUNNER_TEMP/avault-linux-x64.tar.gz"
+          build-support/check-packed-helper.sh "$RUNNER_TEMP/unpacked"
+          build-support/op-helper-smoke.py "$RUNNER_TEMP/unpacked/$OP_HELPER_FILE"
+
+      - name: A helper that is not the one built in fails the check
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wrong"
+          cp "$RUNNER_TEMP/unpacked/avault" "$RUNNER_TEMP/wrong/avault"
+          cp "$RUNNER_TEMP/op-helper/linux-arm64/avault-op" "$RUNNER_TEMP/wrong/$OP_HELPER_FILE"
+          chmod 755 "$RUNNER_TEMP/wrong/$OP_HELPER_FILE"
+          if build-support/check-packed-helper.sh "$RUNNER_TEMP/wrong"; then
+            echo "::error::check-packed-helper.sh accepted a helper with another sum."
+            exit 1
+          fi
