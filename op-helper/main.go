@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"runtime/debug"
 	"time"
 )
 
@@ -50,21 +49,7 @@ func start(args []string) int {
 	if len(args) != 1 {
 		return exitUnsafe
 	}
-	debug.SetTraceback("none")
-	if err := harden(); err != nil {
-		return exitUnsafe
-	}
-	keepOnlyProxyVariables()
-	server := &server{
-		in: os.Stdin, out: os.Stdout,
-		helper:      &helper{way: installGate(), connect: sdkConnect},
-		openWithin:  45 * time.Second,
-		otherWithin: 25 * time.Second,
-		writeWithin: 20 * time.Second,
-		idleEnd:     65 * time.Minute,
-		ageEnd:      12*time.Hour + 5*time.Minute,
-	}
-	return server.serve()
+	return startPlatform()
 }
 
 func keepOnlyProxyVariables() {
