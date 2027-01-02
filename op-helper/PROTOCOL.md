@@ -241,7 +241,10 @@ Go or WebAssembly before exit.
 - Before reading input, restrict process access to the user and harden crash reporting (Appendix C).
   The only inherited handles are the private bootstrap input/output, null stderr and a dedicated
   service lifetime signal. Never inherit avault's own standard handles or a command's handles.
-  Keep the proxy allowlist above; do not inherit arbitrary environment or search paths.
+  `AVAULT_OP_LIFETIME` is the decimal value of that last handle, the read end of an anonymous
+  pipe. The service alone holds the write end. EOF, an error or any input on it means stop.
+  Consume the handle number before clearing the environment down to the proxy allowlist above.
+  Do not pass `GOTRACEBACK`, diagnostics, arbitrary environment or search paths.
 - The **only** token transfer to the helper is the initial length-prefixed JSON on that private
   input. Required: `source` (32 lowercase hex characters), `token` (the service token), `pin`
   (64 lowercase hex characters, the verified helper SHA-256). Optional: `vaults` as for `open`
@@ -252,7 +255,8 @@ Go or WebAssembly before exit.
   Create a duplex byte pipe with that explicit owner and a protected DACL granting that SID alone
   access, `FILE_FLAG_FIRST_PIPE_INSTANCE`, one instance, `PIPE_REJECT_REMOTE_CLIENTS`. Keep that
   instance across disconnects. A loser exits without opening the SDK; the launcher rechecks the
-  winner, not a guessed alternative. A name collision by itself proves nothing about ownership.
+  winner, not a guessed alternative. Exit 4 indicates a possible collision, **not** ownership.
+  Other start failures use 3 (unsafe) or 2 (malformed bootstrap).
 - For **every** client open, even to stop, set `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
   Before writing a byte compare the owner SID from `GetSecurityInfo` on the connected handle
   with the caller's own user SID. Do not give a server impersonation rights, even on an error.

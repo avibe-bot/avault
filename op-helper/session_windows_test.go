@@ -1,0 +1,312 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// Exercise the actual bootstrap, gate, ACLs, pipe and exit paths in a child.
+// Only the test executable has this entry point; it never opens a real account.
+func TestWindowsChild(t *testing.T) {
+	if os.Getenv("AVAULT_OP_TEST_CHILD") != "yes" {
+		return
+	}
+	world := newWorld()
+	world.way = newGate(fakeNetwork{world})
+	world.onCall = func(name string) {
+		if name == "item" {
+			world.mutex.Lock()
+			defer world.mutex.Unlock()
+			world.items[itemLogin].Fields[1].Value += "+"
+		}
+	}
+	os.Exit(runWindows(world.connect, world.way))
+}
+
+type child struct {
+	cmd      *exec.Cmd
+	lifetime *os.File
+	in       io.WriteCloser
+	out      io.ReadCloser
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func launchTest(t *testing.T, b binding) *child {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWindowsChild$")
+	read, keep, err := os.Pipe()
+	check(t, err)
+	defer read.Close()
+	t.Cleanup(func() { keep.Close() })
+	check(t, windows.SetHandleInformation(windows.Handle(read.Fd()), windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT))
+	cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(read.Fd())}}
+	cmd.Env = []string{"AVAULT_OP_TEST_CHILD=yes", "AVAULT_OP_LIFETIME=" + strconv.FormatUint(uint64(read.Fd()), 10)}
+	in, err := cmd.StdinPipe()
+	check(t, err)
+	out, err := cmd.StdoutPipe()
+	check(t, err)
+	check(t, cmd.Start())
+	t.Cleanup(func() {
+		keep.Close()
+		in.Close()
+		out.Close()
+		if cmd.ProcessState == nil {
+			_ = cmd.Wait()
+		}
+	})
+	body, err := json.Marshal(b)
+	check(t, err)
+	check(t, writeFrame(in, body))
+	wipe(body)
+	return &child{cmd, keep, in, out}
+}
+
+func (c *child) ended(t *testing.T, status int) {
+	t.Helper()
+	_ = c.cmd.Wait()
+	if c.cmd.ProcessState.ExitCode() != status {
+		t.Fatalf("unexpected helper exit %d", c.cmd.ProcessState.ExitCode())
+	}
+}
+
+func testBinding() binding {
+	var id [16]byte
+	rand.Read(id[:])
+	return binding{Source: hex.EncodeToString(id[:]), Pin: strings.Repeat("a", 64), Token: goodToken}
+}
+
+type peer struct {
+	r   *records
+	in  io.Reader
+	out io.Writer
+}
+
+func hello(t *testing.T, b binding, in io.Reader, out io.Writer) peer {
+	t.Helper()
+	var salt [64]byte
+	rand.Read(salt[:32])
+	_, err := out.Write(append([]byte("OPW1"), salt[:32]...))
+	check(t, err)
+	_, err = io.ReadFull(in, salt[32:])
+	check(t, err)
+	r, err := b.records(salt[:])
+	check(t, err)
+	p := peer{r, in, out}
+	p.send(t, "client")
+	return p
+}
+
+func (p peer) send(t *testing.T, plain string) {
+	t.Helper()
+	binary.BigEndian.PutUint32(p.r.aad, uint32(len(plain)+16))
+	body := p.r.Seal(nil, nonce("C2H1", p.r.sent), []byte(plain), p.r.aad)
+	p.r.sent++
+	check(t, writeFrame(p.out, body))
+}
+
+func (p peer) take(t *testing.T) []byte {
+	t.Helper()
+	body, err := readFrame(p.in, maxAnswerBytes+16)
+	check(t, err)
+	binary.BigEndian.PutUint32(p.r.aad, uint32(len(body)))
+	plain, err := p.r.Open(nil, nonce("H2C1", p.r.received), body, p.r.aad)
+	check(t, err)
+	p.r.received++
+	return plain
+}
+
+func (c *child) open(t *testing.T, b *binding) {
+	t.Helper()
+	p := hello(t, *b, c.out, c.in)
+	if string(p.take(t)) != "helper" {
+		t.Fatal("missing proof")
+	}
+	p.send(t, `{"id":1,"op":"open"}`)
+	var opened openAnswer
+	check(t, json.Unmarshal(p.take(t), &opened))
+	if !opened.OK || opened.Requests != 2 || len(opened.Vaults) != 1 || opened.Vaults[0].ID != vaultA {
+		t.Fatal("unexpected open")
+	}
+	p.send(t, "commit")
+	if string(p.take(t)) != "ready" {
+		t.Fatal("not committed")
+	}
+	if b.Vaults == nil {
+		b.Vaults = []string{vaultA}
+	}
+	// The bootstrap writer is closed even though the child is very much alive.
+	var one [1]byte
+	if n, err := c.out.Read(one[:]); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatal("bootstrap still open")
+	}
+}
+
+func checkOwner(t *testing.T, h windows.Handle, kind windows.SE_OBJECT_TYPE) {
+	t.Helper()
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	check(t, err)
+	sd, err := windows.GetSecurityInfo(h, kind, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	check(t, err)
+	owner, _, err := sd.Owner()
+	check(t, err)
+	acl, _, err := sd.DACL()
+	check(t, err)
+	if owner == nil || !owner.Equals(u.User.Sid) || acl == nil || acl.AceCount != 1 {
+		t.Fatal("not owner only")
+	}
+	var ace *windows.ACCESS_ALLOWED_ACE
+	check(t, windows.GetAce(acl, 0, &ace))
+	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || !(*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(u.User.Sid) {
+		t.Fatal("unexpected ACE")
+	}
+}
+
+func dial(t *testing.T, b binding) *os.File {
+	t.Helper()
+	sid, _, err := userSecurity()
+	check(t, err)
+	name, err := windows.UTF16PtrFromString(b.pipeName(sid))
+	check(t, err)
+	until := time.Now().Add(5 * time.Second)
+	for {
+		h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.FILE_WRITE_DATA, 0, nil, windows.OPEN_EXISTING, windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+		if errors.Is(err, windows.ERROR_PIPE_BUSY) && time.Now().Before(until) {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		check(t, err)
+		f := os.NewFile(uintptr(h), "client")
+		t.Cleanup(func() { f.Close() })
+		checkOwner(t, h, windows.SE_FILE_OBJECT)
+		return f
+	}
+}
+
+func noReply(t *testing.T, f *os.File) {
+	t.Helper()
+	var one [1]byte
+	if n, err := f.Read(one[:]); n != 0 || err == nil {
+		t.Fatal("rejected request got data")
+	}
+	f.Close()
+}
+
+func TestWindowsPipeOwnerProofFreshReadsAndEnd(t *testing.T) {
+	b := testBinding()
+	c := launchTest(t, b)
+	c.open(t, &b)
+	h, err := windows.OpenProcess(windows.READ_CONTROL, false, uint32(c.cmd.Process.Pid))
+	check(t, err)
+	defer windows.CloseHandle(h)
+	checkOwner(t, h, windows.SE_KERNEL_OBJECT)
+	// A second launch cannot steal the name even under our own SID.
+	launchTest(t, b).ended(t, exitClaim)
+	f := dial(t, b)
+	check(t, writeFrame(f, []byte(`{"op":"version","id":1}`)))
+	noReply(t, f)
+	wrong := b
+	wrong.Token += "x"
+	f = dial(t, b)
+	hello(t, wrong, f, f)
+	noReply(t, f)
+	f = dial(t, b)
+	p := hello(t, b, f, f)
+	p.take(t)
+	p.send(t, `{"id":1,"op":"item","vault":"`+vaultA+`","item":"`+itemLogin+`","proven":14}`)
+	noReply(t, f)
+	for i := 1; i <= 10; i++ {
+		f = dial(t, b)
+		p = hello(t, b, f, f)
+		if string(p.take(t)) != "helper" {
+			t.Fatal("missing helper proof")
+		}
+		p.send(t, `{"id":1,"op":"read","vault":"`+vaultA+`","item":"`+itemLogin+`","fields":["password"]}`)
+		var reply readAnswer
+		check(t, json.Unmarshal(p.take(t), &reply))
+		cost := 2
+		if i == 1 {
+			cost++
+		} // initial active list
+		if !reply.OK || !reply.Proof || reply.Requests != cost || len(reply.Values) != 1 || reply.Values[0].Value != base64.StdEncoding.EncodeToString([]byte(secretText+strings.Repeat("+", i))) {
+			t.Fatalf("read %d not fresh or miscounted", i)
+		}
+		f.Close()
+	}
+	f = dial(t, b)
+	_, err = f.Write([]byte("END1"))
+	check(t, err)
+	c.ended(t, exitEnded)
+}
+
+func TestWindowsPrivateUseAndServiceLoss(t *testing.T) {
+	b := testBinding()
+	b.Once = strings.Repeat("1", 32)
+	b.Vaults = []string{vaultA, vaultB}
+	c := launchTest(t, b)
+	c.open(t, &b)
+	f := dial(t, b)
+	p := hello(t, b, f, f)
+	p.take(t)
+	p.send(t, `{"id":1,"op":"version"}`)
+	p.take(t)
+	f.Close()
+	c.ended(t, exitEnded)
+	b = testBinding()
+	c = launchTest(t, b)
+	c.open(t, &b)
+	f = dial(t, b)
+	p = hello(t, b, f, f)
+	p.take(t)
+	check(t, c.lifetime.Close())
+	c.ended(t, exitEnded)
+}
+
+func TestWindowsSleepAndAgeLimits(t *testing.T) {
+	var l limits
+	if !l.phase(idleLimit-time.Second, proofLimit, false, false) || l.phase(idleLimit, proofLimit, true, false) {
+		t.Fatal("proof extended idle")
+	}
+	l.last = ageLimit - time.Minute
+	if !l.phase(ageLimit-time.Second, proofLimit, true, false) || l.phase(ageLimit, proofLimit, false, true) {
+		t.Fatal("age limit changed")
+	}
+}
+
+func TestWindowsRejectInvalidBootstrap(t *testing.T) {
+	for _, field := range []string{`"once":""`, `"once":"bad"`, `"token":"again"`, `"vaults":null`, `"Vaults":[]`, `"vaults":["` + vaultB + `","` + vaultA + `"]`} {
+		b := testBinding()
+		body, err := json.Marshal(b)
+		check(t, err)
+		var in bytes.Buffer
+		check(t, writeFrame(&in, append(body[:len(body)-1], ","+field+"}"...)))
+		var got binding
+		if got.bootstrap(&in) {
+			t.Fatal("invalid bootstrap admitted")
+		}
+	}
+}
