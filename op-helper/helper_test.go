@@ -812,6 +812,20 @@ func TestANumberBelowTheOneKnownIsNotTaken(t *testing.T) {
 	s.ended(exitEnded)
 }
 
+// A computer that slept through the helper's hour: nothing looked at the clock meanwhile, and the
+// request that arrives first is not answered.
+func TestARequestAfterTheHourIsNotAnswered(t *testing.T) {
+	s := begin(t, newWorld(), func(srv *server) { srv.idleEnd, srv.lookEvery = 60*time.Millisecond, time.Hour })
+	s.open()
+	time.Sleep(150 * time.Millisecond)
+	s.goesOn() // nothing has looked at the clock
+	s.send(`{"id":9,"op":"version"}`)
+	if frame, err := readFrame(s.from, maxAnswerBytes); err == nil {
+		t.Fatalf("a request after the hour was answered: %s", frame)
+	}
+	s.ended(exitEnded)
+}
+
 // 12 hours after its start the helper takes no new request, also when it was never idle.
 func TestItEndsAtItsLastHourThoughNeverIdle(t *testing.T) {
 	s := begin(t, newWorld(), func(srv *server) { srv.ageEnd, srv.idleEnd = 200*time.Millisecond, time.Hour })

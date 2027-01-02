@@ -219,7 +219,9 @@ passed deadline, the helper ends once the answer is written.
 - Two nets under avault's own rule, which ends the helper 60 minutes after the last use and 12 hours
   after its start: after 65 minutes without a request it exits with status 0; 12 hours and 5 minutes
   after its start it takes no new request, finishes the one in hand, and exits with status 0. Both are
-  measured on the wall clock, so the time the computer sleeps counts.
+  measured on the wall clock, so the time the computer sleeps counts. They are looked at every half
+  minute and when a request arrives: a request that comes after either time is NOT answered; the
+  helper exits with status 0, and avault, finding it ended, starts a new one.
 - Deadlines: one HTTP request 20 seconds; `open` 45 seconds in all; every other request 25 seconds in
   all. avault waits a little longer than that and then kills it.
 - Exit status: 0 ended, 2 a broken frame or request, 3 it could not start safely.

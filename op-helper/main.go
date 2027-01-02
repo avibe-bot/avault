@@ -149,9 +149,11 @@ type server struct {
 	writeWithin time.Duration // how long avault may take to read an answer
 	// Two nets under avault's own rule, which ends the helper 60 minutes after the last use and 12
 	// hours after its start. Both are measured on the wall clock, so that the time the computer
-	// sleeps counts: a helper that wakes after its hour ends before it is asked again.
-	idleEnd time.Duration // without a request
-	ageEnd  time.Duration // since its start: then it takes no new request
+	// sleeps counts. They are looked at every half minute and again when a request arrives: a helper
+	// that wakes after its hour does not answer the request that woke it.
+	idleEnd   time.Duration // without a request
+	ageEnd    time.Duration // since its start: then it takes no new request
+	lookEvery time.Duration // how often the two are looked at while nothing arrives; 0: by itself
 	// ahead holds what arrived while the answer before it was still being handed over: avault had
 	// read that answer, this side had not yet seen its own write come back. One request there is
 	// avault asking on; a second one is a request before the answer to the first.
@@ -175,14 +177,22 @@ func (s *server) serve() int {
 
 	started := wall()
 	lastUse := started
-	every := s.idleEnd
-	if s.ageEnd < every {
-		every = s.ageEnd
+	// over says whether one of the two nets has been reached.
+	over := func() bool {
+		now := wall()
+		return now.Sub(lastUse) >= s.idleEnd || now.Sub(started) >= s.ageEnd
 	}
-	if every = every / 4; every > 30*time.Second {
-		every = 30 * time.Second
-	} else if every < time.Millisecond {
-		every = time.Millisecond
+	every := s.lookEvery
+	if every <= 0 {
+		every = s.idleEnd
+		if s.ageEnd < every {
+			every = s.ageEnd
+		}
+		if every = every / 4; every > 30*time.Second {
+			every = 30 * time.Second
+		} else if every < time.Millisecond {
+			every = time.Millisecond
+		}
 	}
 	look := time.NewTicker(every)
 	defer look.Stop()
@@ -195,13 +205,18 @@ func (s *server) serve() int {
 			for waiting {
 				select {
 				case <-look.C:
-					if now := wall(); now.Sub(lastUse) >= s.idleEnd || now.Sub(started) >= s.ageEnd {
+					if over() {
 						return exitEnded
 					}
 				case next = <-frames:
 					waiting = false
 				}
 			}
+		}
+		if over() {
+			// Too late: the request is not answered. avault finds the helper ended and starts a new one.
+			wipe(next.frame)
+			return exitEnded
 		}
 		if errors.Is(next.err, io.EOF) {
 			return exitEnded
