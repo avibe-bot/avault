@@ -2870,6 +2870,9 @@ fn deliver_inject_cmd(
     let input = read_json_input(input, "failed to read deliver inject JSON from stdin")?;
     let inject: InjectInput =
         serde_json::from_slice(input.as_slice()).context("deliver inject JSON is invalid")?;
+    if has_source_input(&inject.secrets) {
+        bail!("not_to_file");
+    }
     let format = validate_inject_request(&inject.secrets, &inject.format)?;
 
     let entries = open_named_secrets(inject.secrets, &unlock)?;
@@ -2884,6 +2887,12 @@ fn deliver_inject_cmd(
     rendered.zeroize();
     println!(r#"{{"ok":true}}"#);
     Ok(0)
+}
+
+fn has_source_input(secrets: &[NamedSecretInput]) -> bool {
+    secrets
+        .iter()
+        .any(|s| matches!(s.material, Material::Source { .. }))
 }
 
 /// Validate an inject request before opening anything and return its normalized format.
@@ -5355,6 +5364,10 @@ fn handle_agent_frame_inner(
                 secrets,
                 _context: _,
             } = request;
+            // Reject the whole plan before admission, key lookup or any provider I/O.
+            if has_source_input(&secrets) {
+                return Err(source::Code::NotToFile.into());
+            }
             reject_agent_named_one_shot_fields(&secrets)?;
             let format = validate_inject_request(&secrets, &format)?;
             let delivery =
@@ -5535,8 +5548,8 @@ fn open_named_secrets_for_agent(
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
     for secret in secrets {
-        if secret.totp && matches!(secret.material, Material::Source { .. }) {
-            return Err(source::Code::WrongKind.into());
+        if matches!(secret.material, Material::Source { .. }) {
+            return Err(source::Code::NotToFile.into());
         }
         reject_agent_one_shot_secret_fields(
             secret.dek_blindbox.as_ref(),
@@ -5604,9 +5617,6 @@ fn reject_agent_env_one_shot_fields(secrets: &[EnvSecretInput]) -> anyhow::Resul
 #[cfg(unix)]
 fn reject_agent_named_one_shot_fields(secrets: &[NamedSecretInput]) -> anyhow::Result<()> {
     for secret in secrets {
-        if secret.totp && matches!(secret.material, Material::Source { .. }) {
-            return Err(source::Code::WrongKind.into());
-        }
         reject_agent_one_shot_secret_fields(
             secret.dek_blindbox.as_ref(),
             secret.approval.as_ref(),

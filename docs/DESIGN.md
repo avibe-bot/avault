@@ -665,7 +665,7 @@ that the browser pins/attests (§11.4).
 
 ## 17. Honest residuals (collected)
 
-- **External sources share the Standard trust root.** A same-UID caller with the exact envelope can cause a delivery; local forget is not server revocation. The executable check is a fence against substitution, not a lock against a same-user attacker. Go and WebAssembly cannot guarantee wiping: process exit is the wipe. While it lives the client contains the token and residual bytes may remain even after a reply. What it read may remain in its memory for up to 60 minutes after last use, bounded by 12 hours from start (finish the current request only). This includes metadata-only uses. avault drops each cached field after 15 idle minutes. Values already delivered to a command, allowed host or explicitly requested inject file cannot be recalled. As for Standard, the consumer can disclose them. Server proofs cover changes received by 1Password, not a save still in transit.
+- **External sources share the Standard trust root.** A same-UID caller with the exact envelope can cause a delivery; local forget is not server revocation. The executable check is a fence against substitution, not a lock against a same-user attacker. Go and WebAssembly cannot guarantee wiping: process exit is the wipe. While it lives the client contains the token and residual bytes may remain even after a reply. What it read may remain in its memory for up to 60 minutes after last use, bounded by 12 hours from start (finish the current request only). This includes metadata-only uses. avault drops each cached field after 15 idle minutes. Values already delivered to a command or allowed host cannot be recalled. As for Standard, the consumer can disclose them. Server proofs cover changes received by 1Password, not a save still in transit.
 - **Standard-create transient plaintext** in Python if not using the blind box — bounded, acceptable, or eliminated by blind-box create (§11.3).
 - **`avault` pubkey distribution integrity** — in-boundary for standard; needs pin/attest for protected (§11.4).
 - **Standard tier ≠ machine-compromise resistance** — it is at-rest + use-gating + no-LLM-exposure, not "safe if the box is owned" (§4.1).
@@ -1601,14 +1601,18 @@ envelope, the normal blind box and actual metadata):
   omitting the required grant gets `grant_id is required`. No provider diagnostics
   accompany these errors. Frames without sources are unchanged.
 
-On `deliver.run`/`deliver.inject` replace any `secrets` element, on
+`deliver.inject` refuses the entire request with `not_to_file` if any input
+is a source. Do this before contacting a helper, opening local secrets or
+writing a file. The same rule applies to one-shot `deliver inject`.
+
+On `deliver.run` replace any `secrets` element, on
 `deliver.fetch` its `auth`, or on `totp` the equivalent top-level fields, with:
 
 ```json
 {"name":"LOGIN.password","tier":"source","source_envelope":{},"vault_id":"abcdefghijklmnopqrstuvwxyz","item_id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","field_id":"password"}
 ```
 
-Keep `env`, `key`, request spec or `min_ttl_secs` as appropriate. No local
+Keep `env`, request spec or `min_ttl_secs` as appropriate. No local
 `envelope`, inline release or extra selector. Item ids have the vault id
 alphabet/length; field ids are opaque UTF-8, 1–128 bytes, no control characters.
 A delivery can mix accounts. Group by source id, rejecting two different
@@ -1630,8 +1634,8 @@ just one vault. Only the worker counts the HTTP attempts. A later use may ask
 again. At most 16 of the 64 connections can be asking or waiting for sources;
 excess work gets `busy` immediately. A complete cache hit under fresh proofs,
 local status and forget need no source place. Release the place before running
-a command, doing a fetch or writing a file. Check the peer while waiting,
-before asking, and at handover on all three paths. A caller disappearing after
+a command or doing a fetch. Check the peer while waiting,
+before asking, and at handover on both paths. A caller disappearing after
 `open` cancels the pending read, not the successful session: do not record a
 provider failure. An action already handed off cannot be recalled.
 
@@ -1720,8 +1724,9 @@ argv, diagnostics, a backup or a staging file.
 **Service and client.** `avault.exe source exchange` takes a single JSON
 object on stdin and returns a single result frame as above (1 MiB each).
 Use `source.connect`, `source.list`, `source.item`, `source.status` and
-`source.forget`, plus `deliver.run`, `deliver.inject`, `deliver.fetch` and
-`totp` with the same source inputs and delivery policy. No raw `read` verb.
+`source.forget`, plus `deliver.run`, `deliver.fetch` and `totp` with the same
+source inputs and delivery policy. Refuse `deliver.inject` with `not_to_file`.
+No raw `read` verb.
 Keep a run's command streams separate from its control result. No grant
 substitution: reject Protected inputs and grant ids here. Existing local-only
 paths do not change. `probe:false` authenticates locally, reports unknown

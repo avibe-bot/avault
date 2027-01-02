@@ -581,11 +581,9 @@ fn source_unbound_vault_rejected_before_any_io() {
     totp["type"] = json!("totp");
     let mut auth = input(&env, "password");
     auth["vault_id"] = json!(bad);
-    let output = dir.path().join("unbound");
     for req in [
         run,
         totp,
-        json!({"type":"deliver.inject","format":"json","path":output,"secrets":[auth]}),
         json!({"type":"deliver.fetch","auth":auth,"request":{"method":"GET","url":"http://127.0.0.1/","allowed_hosts":["127.0.0.1"]}}),
         json!({"type":"source.item","envelope":env,"vault_id":bad,"item_id":ITEM}),
         json!({"type":"source.list","envelope":env,"vault_id":bad}),
@@ -600,7 +598,6 @@ fn source_unbound_vault_rejected_before_any_io() {
     ] {
         assert_eq!(rpc(&agent, req)["code"], "failed");
     }
-    assert!(!output.exists());
     assert_eq!(count(dir.path(), "open"), 0);
 }
 
@@ -1047,8 +1044,8 @@ fn source_seventeen_running_children_leave_places_for_the_next_read() {
 }
 
 #[test]
-fn source_cancelled_during_read_never_posts_writes_or_runs() {
-    for what in ["fetch", "inject", "run"] {
+fn source_cancelled_during_read_never_posts_or_runs() {
+    for what in ["fetch", "run"] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let agent = fake(root, Arc::default());
@@ -1056,14 +1053,11 @@ fn source_cancelled_during_read_never_posts_writes_or_runs() {
         fs::write(root.join("mode"), "pause:read").unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let (file, mark) = (root.join("out"), root.join("ran"));
+        let mark = root.join("ran");
         let secret = input(&env, "password");
         let request = match what {
             "fetch" => {
                 json!({"type":"deliver.fetch","auth":secret,"request":{"url":format!("http://{}/pay", listener.local_addr().unwrap()),"method":"POST","allowed_hosts":["127.0.0.1"]}})
-            }
-            "inject" => {
-                json!({"type":"deliver.inject","format":"json","path":file,"secrets":[secret]})
             }
             _ => {
                 let mut request = run(&env, "password");
@@ -1097,7 +1091,7 @@ fn source_cancelled_during_read_never_posts_writes_or_runs() {
             );
             assert_eq!(reply["code"], "delivery_failed");
             assert_eq!(reply["requests"], 9);
-            assert!(!file.exists() && !mark.exists());
+            assert!(!mark.exists());
         });
     }
 }
@@ -1143,18 +1137,45 @@ fn source_local_errors_keep_the_ordinary_text_including_a_missing_protected_gran
 }
 
 #[test]
-fn source_inject_and_fetch_share_the_authenticated_field() {
+fn source_inject_rejects_whole_plan_before_helper_or_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), Arc::default());
+    let file = dir.path().join("output");
+    let secret = input(&env(), "password");
+    let local = avault_core::seal(&MASTER, "LOCAL", b"ok").unwrap();
+    for secrets in [
+        json!([secret]),
+        json!([{"name":"LOCAL","envelope":local},secret]),
+    ] {
+        let plan = json!({"format":"json","path":file,"secrets":secrets});
+        let mut request = plan.clone();
+        request["type"] = json!("deliver.inject");
+        let reply = rpc(&agent, request);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["code"], "not_to_file");
+        assert_eq!(reply["error"], "not_to_file");
+        assert_eq!(reply["requests"], 0);
+        let err = crate::deliver_inject_cmd(
+            &[],
+            &crate::CliConfig {
+                store: crate::StoreSelection::File,
+            },
+            &mut serde_json::to_vec(&plan).unwrap().as_slice(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "not_to_file");
+        assert!(!file.exists());
+        assert!(!dir.path().join("trace").exists());
+    }
+}
+
+#[test]
+fn source_fetch_uses_the_authenticated_field() {
     use std::io::{Read, Write};
     let dir = tempfile::tempdir().unwrap();
     let agent = fake(dir.path(), Arc::default());
     let env = env();
     let secret = input(&env, "password");
-    let file = dir.path().join("explicit-output");
-    let local = avault_core::seal(&MASTER, "LOCAL", b"ok").unwrap();
-    let inject = json!({"type":"deliver.inject","format":"json","path":file,"secrets":[secret,{"name":"LOCAL","envelope":local}]});
-    assert_eq!(rpc(&agent, inject)["result"]["ok"], true);
-    let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    assert!(written == json!({"LOGIN":"synthetic-field","LOCAL":"ok"}));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
@@ -1176,7 +1197,7 @@ fn source_inject_and_fetch_share_the_authenticated_field() {
     let fetch = json!({"type":"deliver.fetch","auth":secret,"request":{"method":"GET","url":url,"allowed_hosts":["127.0.0.1"]}});
     let reply = rpc(&agent, fetch);
     assert_eq!(reply["result"]["status"], 200);
-    assert_eq!(reply["requests"], 0);
+    assert_eq!(reply["requests"], 9);
     server.join().unwrap();
     agent.begin_shutdown();
     wait_for(|| count(dir.path(), "eof") == 1);
