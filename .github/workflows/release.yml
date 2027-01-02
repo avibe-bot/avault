@@ -10,29 +10,336 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The one Go toolchain op-helper is built with: the official archive, checked by this SHA-256.
+  GO_VERSION: "1.27.5"
+  GO_LINUX_AMD64_SHA256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 
+# The order is the point of this file. op-helper (the small program around 1Password's SDK) is built
+# for every target in one Linux job; the two macOS ones are signed and notarized in a job that builds
+# nothing; only then is avault built, with the SHA-256 of the FINISHED helper file built in; then
+# avault is signed as before. No job that holds the certificate runs cargo or go build.
 jobs:
+  op-helper:
+    name: Build op-helper
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+      GOFLAGS: -mod=readonly
+      GOTOOLCHAIN: local
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag is reachable from master
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin master
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::Release tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not reachable from origin/master."
+            echo "::error::Merge the release commit to master before pushing a v* tag."
+            exit 1
+          fi
+
+      - name: Install the pinned Go toolchain
+        run: |
+          build-support/install-go.sh "$GO_VERSION" "$GO_LINUX_AMD64_SHA256" "$RUNNER_TEMP/go-root"
+          echo "$RUNNER_TEMP/go-root/go/bin" >> "$GITHUB_PATH"
+
+      - name: Run op-helper tests
+        working-directory: op-helper
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build op-helper for every target
+        run: build-support/build-op-helper.sh "$GITHUB_WORKSPACE/dist-helper"
+
+      - name: Start the built helper
+        run: build-support/op-helper-smoke.py dist-helper/linux-x64/avault-op
+
+      - name: Upload unsigned macOS arm64 helper
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-op-helper-macos-arm64
+          path: dist-helper/macos-arm64/
+          if-no-files-found: error
+
+      - name: Upload unsigned macOS x64 helper
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-op-helper-macos-x64
+          path: dist-helper/macos-x64/
+          if-no-files-found: error
+
+      - name: Upload Linux x64 helper
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: op-helper-linux-x64
+          path: dist-helper/linux-x64/
+          if-no-files-found: error
+
+      - name: Upload Linux arm64 helper
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: op-helper-linux-arm64
+          path: dist-helper/linux-arm64/
+          if-no-files-found: error
+
+  op-helper-macos:
+    name: Sign op-helper ${{ matrix.target_name }}
+    # The same runners, environment and steps as macos-artifact below, for the helper's own file.
+    # It builds nothing. The steps are repeated here on purpose rather than shared: the job that
+    # signs avault stays exactly as it was reviewed and has released.
+    runs-on: ${{ matrix.os }}
+    needs: op-helper
+    environment: apple-signing
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_name: macos-arm64
+            os: macos-26
+          - target_name: macos-x64
+            os: macos-26-intel
+    env:
+      # Its own identifier: the Keychain approval of avault (bot.avibe.avault) never covers it.
+      CODESIGN_IDENTIFIER: bot.avibe.avault.op
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned helper
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-op-helper-${{ matrix.target_name }}
+          path: unsigned-helper
+
+      - name: Verify unsigned helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd unsigned-helper
+            shasum -a 256 -c avault-op.sha256
+          )
+          mkdir -p dist-helper
+          cp unsigned-helper/avault-op dist-helper/avault-op
+          chmod 755 dist-helper/avault-op
+
+      - name: Require Apple signing secrets
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=""
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                      APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_PRIVATE_KEY; do
+            if [[ -z "${!name}" ]]; then
+              missing="${missing} ${name}"
+            fi
+          done
+          if [[ -n "$missing" ]]; then
+            echo "::error::op-helper must be Developer ID signed and notarized; missing apple-signing environment secrets:${missing}"
+            exit 1
+          fi
+          if [[ ! "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::APPLE_TEAM_ID must be the 10-character Apple Team ID."
+            exit 1
+          fi
+          if [[ "$APPLE_SIGNING_IDENTITY" != "Developer ID Application: "*" (${APPLE_TEAM_ID})" ]]; then
+            echo "::error::APPLE_SIGNING_IDENTITY must be 'Developer ID Application: <name> (<APPLE_TEAM_ID>)'."
+            exit 1
+          fi
+          if [[ "$APPLE_API_PRIVATE_KEY" != *"-----BEGIN PRIVATE KEY-----"* ]]; then
+            echo "::error::APPLE_API_PRIVATE_KEY must be the raw text of the AuthKey_<key id>.p8 file."
+            exit 1
+          fi
+
+      - name: Import Developer ID certificate
+        # A Keychain prompt would hang this step and signing; fail fast instead.
+        timeout-minutes: 10
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/avault-signing.keychain-db"
+          certificate="$RUNNER_TEMP/avault-signing.p12"
+          keychain_password="$(uuidgen)"
+          if ! printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$certificate"; then
+            echo "::error::APPLE_CERTIFICATE is not valid base64; store the output of: base64 -i DeveloperID.p12"
+            exit 1
+          fi
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          if ! security import "$certificate" -k "$keychain" -f pkcs12 \
+              -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign; then
+            echo "::error::Could not import APPLE_CERTIFICATE (security error above). Check APPLE_CERTIFICATE_PASSWORD, and that APPLE_CERTIFICATE is the base64 of the Developer ID Application .p12 exported with its private key."
+            exit 1
+          fi
+          rm -f "$certificate"
+          # Let codesign use the private key without a Keychain prompt.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$keychain" > /dev/null
+          # codesign finds the identity's certificate chain through the search list.
+          search_list=()
+          while IFS= read -r path; do
+            search_list+=("$path")
+          done < <(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"$//')
+          security list-keychains -d user -s "$keychain" ${search_list[@]+"${search_list[@]}"}
+          identities="$(security find-identity -v -p codesigning "$keychain")"
+          if ! grep -Fq "\"${APPLE_SIGNING_IDENTITY}\"" <<<"$identities"; then
+            echo "::error::APPLE_CERTIFICATE holds no valid code-signing identity named APPLE_SIGNING_IDENTITY. Identities in the .p12:"
+            security find-identity -p codesigning "$keychain"
+            exit 1
+          fi
+
+      - name: Sign op-helper
+        timeout-minutes: 10
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # One entitlement, on this file alone: the WebAssembly runtime inside it needs
+          # unsigned executable memory under the hardened runtime. Library validation stays on.
+          codesign \
+            --force \
+            --timestamp \
+            --options runtime \
+            --identifier "$CODESIGN_IDENTIFIER" \
+            --entitlements build-support/avault-op.entitlements.plist \
+            --keychain "$RUNNER_TEMP/avault-signing.keychain-db" \
+            --sign "$APPLE_SIGNING_IDENTITY" \
+            dist-helper/avault-op
+
+      - name: Verify code identity and entitlements
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          build-support/verify-macos-codesign.sh dist-helper/avault-op "$CODESIGN_IDENTIFIER" "$APPLE_TEAM_ID"
+          build-support/verify-macos-entitlements.sh dist-helper/avault-op build-support/avault-op.entitlements.plist
+
+      - name: Notarize op-helper
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api_key="$RUNNER_TEMP/avault-notary-key.p8"
+          archive="$RUNNER_TEMP/avault-notarize.zip"
+          result="$RUNNER_TEMP/avault-notary-result.json"
+          # The subshell's umask creates the key file as mode 600.
+          (umask 077 && printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$api_key")
+          notary_auth=(--key "$api_key" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+          # notarytool takes a zip. A bare Mach-O cannot be stapled; Gatekeeper
+          # looks its ticket up online.
+          ditto -c -k --keepParent dist-helper/avault-op "$archive"
+          submit_status=0
+          xcrun notarytool submit "$archive" "${notary_auth[@]}" \
+            --wait --timeout 1h --output-format json > "$result" || submit_status=$?
+          cat "$result"
+          if ! status="$(plutil -extract status raw -o - "$result" 2>/dev/null)"; then
+            status=""
+          fi
+          if [[ "$status" != "Accepted" ]]; then
+            echo "::error::Notarization of op-helper finished with status '${status:-unknown}' (notarytool exit ${submit_status})."
+            if submission_id="$(plutil -extract id raw -o - "$result" 2>/dev/null)"; then
+              xcrun notarytool log "$submission_id" "${notary_auth[@]}" || true
+            fi
+            exit 1
+          fi
+
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/avault-signing.keychain-db"
+          # delete-keychain also drops the keychain from the user search list.
+          if [[ -e "$keychain" ]]; then
+            security delete-keychain "$keychain"
+          fi
+          rm -f \
+            "$RUNNER_TEMP/avault-signing.p12" \
+            "$RUNNER_TEMP/avault-notary-key.p8" \
+            "$RUNNER_TEMP/avault-notarize.zip" \
+            "$RUNNER_TEMP/avault-notary-result.json"
+
+      - name: Start the signed helper
+        # Under the Developer ID signature and the hardened runtime, 1Password's core must start.
+        run: build-support/op-helper-smoke.py dist-helper/avault-op
+
+      - name: Record the finished helper's sum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-helper
+          shasum -a 256 avault-op > avault-op.sha256
+          cat avault-op.sha256
+
+      - name: Upload finished macOS helper
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: op-helper-${{ matrix.target_name }}
+          path: |
+            dist-helper/avault-op
+            dist-helper/avault-op.sha256
+          if-no-files-found: error
+
   build:
     name: Build ${{ matrix.target_name }}
     runs-on: ${{ matrix.os }}
+    needs:
+      - op-helper
+      - op-helper-macos
     strategy:
       fail-fast: false
       matrix:
         include:
           - target_name: macos-arm64
             rust_target: aarch64-apple-darwin
+            helper: true
             os: macos-15
             binary: avault
             strip: true
             required: true
           - target_name: macos-x64
             rust_target: x86_64-apple-darwin
+            helper: true
             os: macos-15-intel
             binary: avault
             strip: true
             required: true
           - target_name: linux-x64
             rust_target: x86_64-unknown-linux-gnu
+            helper: true
             os: ubuntu-latest
             binary: avault
             strip: true
@@ -40,6 +347,7 @@ jobs:
             linux_container: rust:1.86-bullseye
           - target_name: linux-arm64
             rust_target: aarch64-unknown-linux-gnu
+            helper: true
             os: ubuntu-24.04-arm
             binary: avault
             strip: true
@@ -47,12 +355,14 @@ jobs:
             linux_container: rust:1.86-bullseye
           - target_name: windows-x64
             rust_target: x86_64-pc-windows-msvc
+            helper: false
             os: windows-latest
             binary: avault.exe
             strip: false
             required: true
           - target_name: windows-arm64
             rust_target: aarch64-pc-windows-msvc
+            helper: false
             os: windows-latest
             binary: avault.exe
             strip: false
@@ -112,6 +422,34 @@ jobs:
             exit 1
           fi
 
+      - name: Download the finished op-helper
+        if: matrix.helper == true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: op-helper-${{ matrix.target_name }}
+          path: op-helper-finished
+
+      - name: Take the finished helper's sum into the build
+        # avault starts only the helper whose SHA-256 is built into it. The sum is taken from the
+        # finished file: for macOS that is the signed and notarized one.
+        if: matrix.helper == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd op-helper-finished
+          if command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 -c avault-op.sha256
+          else
+            sha256sum -c avault-op.sha256
+          fi
+          sum="$(cut -d' ' -f1 avault-op.sha256)"
+          if [[ ! "$sum" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::avault-op.sha256 does not hold a SHA-256."
+            exit 1
+          fi
+          echo "AVAULT_OP_HELPER_SHA256=$sum" >> "$GITHUB_ENV"
+          echo "OP_HELPER_FILE=avault-op-${sum:0:12}" >> "$GITHUB_ENV"
+
       - name: Build Linux release binary
         if: runner.os == 'Linux'
         env:
@@ -122,6 +460,7 @@ jobs:
           docker run --rm \
             -e CARGO_TERM_COLOR=always \
             -e RUST_TARGET \
+            -e AVAULT_OP_HELPER_SHA256 \
             -v "$PWD":/work \
             -w /work \
             "$LINUX_CONTAINER" \
@@ -168,7 +507,13 @@ jobs:
           asset="avault-${version}-${{ matrix.target_name }}"
           mkdir -p "dist/${asset}"
           cp "target/${{ matrix.rust_target }}/release/${{ matrix.binary }}" "dist/${asset}/${{ matrix.binary }}"
-          tar -C "dist/${asset}" -czf "dist/${asset}.tar.gz" "${{ matrix.binary }}"
+          members=("${{ matrix.binary }}")
+          if [[ -n "${OP_HELPER_FILE:-}" ]]; then
+            cp op-helper-finished/avault-op "dist/${asset}/${OP_HELPER_FILE}"
+            chmod 755 "dist/${asset}/${OP_HELPER_FILE}"
+            members+=("$OP_HELPER_FILE")
+          fi
+          tar -C "dist/${asset}" -czf "dist/${asset}.tar.gz" "${members[@]}"
           (
             cd dist
             if command -v shasum >/dev/null 2>&1; then
@@ -177,6 +522,20 @@ jobs:
               sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256"
             fi
           )
+
+      - name: Check the packed Linux archive once more
+        # Unpacked afresh: the sum inside avault is the sum of the helper beside it. The macOS
+        # archives get the same check in macos-artifact, once avault is signed.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          asset="avault-${version}-${{ matrix.target_name }}"
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -C "$RUNNER_TEMP/unpacked" -xzf "dist/${asset}.tar.gz"
+          build-support/check-packed-helper.sh "$RUNNER_TEMP/unpacked"
+          build-support/op-helper-smoke.py "$RUNNER_TEMP/unpacked/${OP_HELPER_FILE}"
 
       - name: Upload unsigned macOS build artifact
         if: startsWith(matrix.target_name, 'macos-')
@@ -355,6 +714,27 @@ jobs:
             "dist/avault-${version}-${{ matrix.target_name }}/avault" \
             "$CODESIGN_IDENTIFIER" \
             "$APPLE_TEAM_ID"
+          # avault itself carries no entitlement, now as before.
+          build-support/verify-macos-entitlements.sh \
+            "dist/avault-${version}-${{ matrix.target_name }}/avault" none
+
+      - name: Verify op-helper in the archive
+        # It was signed and notarized in op-helper-macos and is not signed again here: its bytes are
+        # the ones whose sum avault was built with.
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          shopt -s nullglob
+          helpers=("dist/avault-${version}-${{ matrix.target_name }}"/avault-op-*)
+          if [[ ${#helpers[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one op-helper in the archive, found ${#helpers[@]}."
+            exit 1
+          fi
+          build-support/verify-macos-codesign.sh "${helpers[0]}" bot.avibe.avault.op "$APPLE_TEAM_ID"
+          build-support/verify-macos-entitlements.sh "${helpers[0]}" build-support/avault-op.entitlements.plist
 
       - name: Notarize macOS binary
         env:
@@ -425,11 +805,25 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           asset="avault-${version}-${{ matrix.target_name }}"
           mkdir -p dist-final
-          tar -C "dist/${asset}" -czf "dist-final/${asset}.tar.gz" avault
+          helper="$(cd "dist/${asset}" && ls avault-op-*)"
+          tar -C "dist/${asset}" -czf "dist-final/${asset}.tar.gz" avault "$helper"
           (
             cd dist-final
             shasum -a 256 "${asset}.tar.gz" > "${asset}.tar.gz.sha256"
           )
+
+      - name: Check the packed macOS archive once more
+        # Unpacked afresh, as Avibe will: the sum inside the signed avault is the sum of the helper
+        # beside it, and that helper starts.
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          asset="avault-${version}-${{ matrix.target_name }}"
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -C "$RUNNER_TEMP/unpacked" -xzf "dist-final/${asset}.tar.gz"
+          build-support/check-packed-helper.sh "$RUNNER_TEMP/unpacked"
+          build-support/op-helper-smoke.py "$RUNNER_TEMP/unpacked"/avault-op-*
 
       - name: Upload macOS release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -464,6 +858,8 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
+          import tarfile
           from pathlib import Path
 
           version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
@@ -484,6 +880,21 @@ jobs:
               target = asset.removeprefix(prefix).removesuffix(suffix)
               sha_path = dist / f"{asset}.sha256"
               digest = sha_path.read_text(encoding="utf-8").split()[0]
+              # avault alone on Windows; avault and exactly one op-helper everywhere else.
+              with tarfile.open(asset_path, mode="r:gz") as archive:
+                  members = sorted(item.name for item in archive.getmembers() if item.isfile())
+                  if len(members) != len(archive.getmembers()):
+                      raise SystemExit(f"{asset} holds something that is not a plain file")
+              if target.startswith("windows-"):
+                  expected = members == ["avault.exe"]
+              else:
+                  expected = (
+                      len(members) == 2
+                      and members[0] == "avault"
+                      and re.fullmatch(r"avault-op-[0-9a-f]{12}", members[1]) is not None
+                  )
+              if not expected:
+                  raise SystemExit(f"{asset} holds {members}")
               targets[target] = {
                   "asset": asset,
                   "sha256": digest,
