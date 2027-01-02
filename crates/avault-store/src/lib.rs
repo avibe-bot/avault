@@ -39,6 +39,11 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(unix)]
+mod clock;
+#[cfg(unix)]
+pub use clock::BootInstant;
+
 #[cfg(target_os = "linux")]
 use std::convert::TryFrom;
 #[cfg(target_os = "linux")]

@@ -13,6 +13,8 @@ use avault_core::{
     generate_totp_at, BlindBox, BlindBoxContext, ExportBlob, LocalSignerProvider, Sealed,
     SecretGeneration, SignatureScheme, SignerProvider, TotpSpec,
 };
+#[cfg(unix)]
+use avault_store::BootInstant;
 use avault_store::{Backend, MasterKey, PassphraseFileStore};
 #[cfg(unix)]
 use base64::engine::general_purpose::STANDARD as B64;
@@ -943,8 +945,8 @@ fn parse_approval_context(input: &ApprovalContextInput) -> anyhow::Result<Approv
 }
 
 #[cfg(unix)]
-fn approval_expiry_instant(expires_at_unix: u64) -> anyhow::Result<Instant> {
-    let now_instant = Instant::now();
+fn approval_expiry_instant(expires_at_unix: u64) -> anyhow::Result<BootInstant> {
+    let now_instant = BootInstant::now();
     let now = SystemTime::now();
     let expires_at = UNIX_EPOCH
         .checked_add(Duration::from_secs(expires_at_unix))
@@ -4093,7 +4095,7 @@ struct GrantKey {
 #[cfg(unix)]
 #[derive(Clone)]
 struct GrantEntry {
-    expires_at: Instant,
+    expires_at: BootInstant,
     deks: HashMap<AgentDekKey, Arc<MasterKey>>,
 }
 
@@ -4127,8 +4129,8 @@ impl AgentDekPurpose {
 #[cfg(unix)]
 struct AgentState {
     grants: HashMap<GrantKey, GrantEntry>,
-    used_grant_nonces: HashMap<Vec<u8>, Instant>,
-    last_activity: Instant,
+    used_grant_nonces: HashMap<Vec<u8>, BootInstant>,
+    last_activity: BootInstant,
     idle_timeout: Duration,
     shutting_down: bool,
 }
@@ -4139,7 +4141,7 @@ impl AgentState {
         Self {
             grants: HashMap::new(),
             used_grant_nonces: HashMap::new(),
-            last_activity: Instant::now(),
+            last_activity: BootInstant::now(),
             idle_timeout,
             shutting_down: false,
         }
@@ -4148,11 +4150,11 @@ impl AgentState {
     fn record_activity(&mut self) {
         // Expire first so activity can never revive grants that already went idle.
         self.purge();
-        self.last_activity = Instant::now();
+        self.last_activity = BootInstant::now();
     }
 
     fn purge(&mut self) {
-        let now = Instant::now();
+        let now = BootInstant::now();
         if now.duration_since(self.last_activity) >= self.idle_timeout {
             self.grants.clear();
         }
@@ -4162,7 +4164,7 @@ impl AgentState {
     }
 
     fn get_live_grant(&self, scope: &GrantKey) -> anyhow::Result<&GrantEntry> {
-        let now = Instant::now();
+        let now = BootInstant::now();
         if now.duration_since(self.last_activity) >= self.idle_timeout {
             bail!("grant is missing or expired");
         }
@@ -4183,13 +4185,13 @@ impl AgentState {
         &mut self,
         scope: GrantKey,
         grant: GrantEntry,
-        nonces: Vec<(Vec<u8>, Instant)>,
+        nonces: Vec<(Vec<u8>, BootInstant)>,
     ) -> anyhow::Result<()> {
         if self.shutting_down {
             bail!("agent is shutting down");
         }
         self.purge();
-        let now = Instant::now();
+        let now = BootInstant::now();
         // Opening the DEK blind boxes takes time; the TTL or approval deadline may have passed.
         if grant.expires_at <= now {
             bail!("grant expired before it was published");
@@ -4223,7 +4225,7 @@ enum AgentMasterSource {
 #[cfg(unix)]
 struct CachedMaster {
     key: Arc<MasterKey>,
-    last_used: Instant,
+    last_used: BootInstant,
 }
 
 #[cfg(unix)]
@@ -4248,7 +4250,7 @@ struct AgentMasterCache {
 }
 
 #[cfg(unix)]
-type AgentClock = Box<dyn Fn() -> Instant + Send + Sync>;
+type AgentClock = Box<dyn Fn() -> BootInstant + Send + Sync>;
 
 #[cfg(unix)]
 impl AgentMasterCache {
@@ -4256,7 +4258,7 @@ impl AgentMasterCache {
         Self {
             source,
             idle_timeout,
-            clock: Box::new(Instant::now),
+            clock: Box::new(BootInstant::now),
             cached: Mutex::new(CachedMasterState {
                 entry: None,
                 closed: false,
@@ -4324,7 +4326,7 @@ impl AgentMasterCache {
         }))
     }
 
-    fn expire(&self, cached: &mut Option<CachedMaster>, now: Instant) {
+    fn expire(&self, cached: &mut Option<CachedMaster>, now: BootInstant) {
         if cached
             .as_ref()
             .is_some_and(|cached| now.duration_since(cached.last_used) >= self.idle_timeout)
@@ -4342,7 +4344,7 @@ impl AgentMasterCache {
 
     /// Lock the cache, then read the clock inside the critical section. Updates are therefore
     /// applied in time order: a stale reading can never overwrite a newer `last_used`.
-    fn lock_cached(&self) -> anyhow::Result<(MutexGuard<'_, CachedMasterState>, Instant)> {
+    fn lock_cached(&self) -> anyhow::Result<(MutexGuard<'_, CachedMasterState>, BootInstant)> {
         let cached = self
             .cached
             .lock()
@@ -5092,7 +5094,7 @@ fn handle_agent_frame_inner(
             if ttl_secs > MAX_AGENT_GRANT_TTL_SECS {
                 bail!("grant ttl_secs exceeds maximum");
             }
-            let requested_expires_at = Instant::now()
+            let requested_expires_at = BootInstant::now()
                 .checked_add(Duration::from_secs(ttl_secs))
                 .context("grant expiration is invalid")?;
             let mut deks = HashMap::with_capacity(request.deks.len());
@@ -5105,9 +5107,12 @@ fn handle_agent_frame_inner(
                 validate_approval_not_expired(approval.expires_at_unix)?;
                 let approval_expires_at = approval_expiry_instant(approval.expires_at_unix)?;
                 grant_expires_at = grant_expires_at.min(approval_expires_at);
-                if used_nonces.iter().any(|(nonce, _): &(Vec<u8>, Instant)| {
-                    nonce.as_slice() == approval.nonce.as_slice()
-                }) {
+                if used_nonces
+                    .iter()
+                    .any(|(nonce, _): &(Vec<u8>, BootInstant)| {
+                        nonce.as_slice() == approval.nonce.as_slice()
+                    })
+                {
                     bail!("duplicate grant approval nonce");
                 }
                 let (context, key) = match purpose {
@@ -5910,7 +5915,7 @@ mod tests {
                 .entry
                 .as_mut()
                 .unwrap()
-                .last_used = Instant::now() - age;
+                .last_used = BootInstant::now() - age;
         }
 
         fn agent_with(source: AgentMasterSource) -> Arc<AgentShared> {
@@ -5945,11 +5950,11 @@ mod tests {
                     grant_id: grant_id.to_string(),
                 },
                 GrantEntry {
-                    expires_at: Instant::now() + Duration::from_secs(60),
+                    expires_at: BootInstant::now() + Duration::from_secs(60),
                     deks: HashMap::from([(deliver_key(name), dek)]),
                 },
             );
-            state.last_activity = Instant::now();
+            state.last_activity = BootInstant::now();
             weak
         }
 
@@ -6121,12 +6126,12 @@ mod tests {
         #[test]
         fn grant_publish_is_atomic_with_activity_and_rejects_replay() {
             let mut state = AgentState::new(Duration::from_secs(1));
-            state.last_activity = Instant::now() - Duration::from_secs(5);
+            state.last_activity = BootInstant::now() - Duration::from_secs(5);
             let scope = GrantKey {
                 grant_id: "fresh".to_string(),
             };
             let nonce = vec![7u8; 16];
-            let expires = Instant::now() + Duration::from_secs(60);
+            let expires = BootInstant::now() + Duration::from_secs(60);
             state
                 .publish_grant(
                     scope.clone(),
@@ -6172,7 +6177,7 @@ mod tests {
                     if cache.cached.try_lock().is_ok() {
                         unlocked_reads.fetch_add(1, Ordering::SeqCst);
                     }
-                    Instant::now()
+                    BootInstant::now()
                 });
                 cache
             });
@@ -6206,7 +6211,7 @@ mod tests {
         #[test]
         fn grant_that_expired_while_opening_is_not_published() {
             let mut state = AgentState::new(Duration::from_secs(60));
-            let activity = Instant::now() - Duration::from_secs(5);
+            let activity = BootInstant::now() - Duration::from_secs(5);
             state.last_activity = activity;
             let nonce = vec![9u8; 16];
             let err = state
@@ -6215,10 +6220,10 @@ mod tests {
                         grant_id: "late".to_string(),
                     },
                     GrantEntry {
-                        expires_at: Instant::now() - Duration::from_millis(1),
+                        expires_at: BootInstant::now() - Duration::from_millis(1),
                         deks: HashMap::new(),
                     },
-                    vec![(nonce, Instant::now() + Duration::from_secs(60))],
+                    vec![(nonce, BootInstant::now() + Duration::from_secs(60))],
                 )
                 .unwrap_err();
             assert!(err.to_string().contains("expired"));
@@ -6366,11 +6371,11 @@ mod tests {
                     grant_id: "idle".to_string(),
                 },
                 GrantEntry {
-                    expires_at: Instant::now() + Duration::from_secs(60),
+                    expires_at: BootInstant::now() + Duration::from_secs(60),
                     deks: HashMap::new(),
                 },
             );
-            state.last_activity = Instant::now() - Duration::from_secs(2);
+            state.last_activity = BootInstant::now() - Duration::from_secs(2);
             state.record_activity();
             assert!(state.grants.is_empty());
         }
@@ -6380,7 +6385,7 @@ mod tests {
             let (source, loads) = counting_loader(0x45);
             let agent = agent_with(source);
             install_grant(&agent, "grant", "API_TOKEN", &[0x26u8; 32]);
-            let activity = Instant::now() - Duration::from_secs(30);
+            let activity = BootInstant::now() - Duration::from_secs(30);
             agent.state().unwrap().last_activity = activity;
 
             let pubkey = frame(&agent, serde_json::json!({"type": "pubkey"}));
@@ -6658,7 +6663,7 @@ mod tests {
         state.grants.insert(
             scope.clone(),
             GrantEntry {
-                expires_at: Instant::now() - Duration::from_millis(1),
+                expires_at: BootInstant::now() - Duration::from_millis(1),
                 deks: HashMap::new(),
             },
         );
@@ -6678,11 +6683,11 @@ mod tests {
         let scope = GrantKey {
             grant_id: "idle-grant".to_string(),
         };
-        state.last_activity = Instant::now() - Duration::from_secs(2);
+        state.last_activity = BootInstant::now() - Duration::from_secs(2);
         state.grants.insert(
             scope.clone(),
             GrantEntry {
-                expires_at: Instant::now() + Duration::from_secs(60),
+                expires_at: BootInstant::now() + Duration::from_secs(60),
                 deks: HashMap::new(),
             },
         );
@@ -6796,7 +6801,7 @@ mod tests {
         let source = AgentMasterSource::Store(Box::new(|_| bail!("unused")));
         let agent = AgentShared::new(keypair, source, Duration::from_secs(60));
         let nonce = b"consumed-nonce-16".to_vec();
-        let future = Instant::now() + Duration::from_secs(60);
+        let future = BootInstant::now() + Duration::from_secs(60);
         let scope = GrantKey {
             grant_id: "g-1".to_string(),
         };
