@@ -211,7 +211,8 @@ func begin(t *testing.T, world *fakeWorld, tune func(*server)) *session {
 	srv := &server{
 		in: inRead, out: outWrite,
 		helper:     &helper{way: world.way, connect: world.connect},
-		openWithin: 2 * time.Second, otherWithin: 2 * time.Second, writeWithin: 2 * time.Second, idleEnd: time.Minute,
+		openWithin: 2 * time.Second, otherWithin: 2 * time.Second, writeWithin: 2 * time.Second,
+		idleEnd: time.Minute, ageEnd: time.Hour,
 	}
 	if tune != nil {
 		tune(srv)
@@ -718,6 +719,119 @@ func TestAFieldIdCarriedTwiceIsNotGivenOut(t *testing.T) {
 	s.ended(exitEnded)
 }
 
+// avault hands over the number it holds as proven: the helper asks 1Password for no version of its
+// own, and says that its answer is no proof.
+func TestAReadWithAProvenNumberAsksNoVersion(t *testing.T) {
+	world := newWorld()
+	s := begin(t, world, nil)
+	for _, request := range []string{
+		`{"op":"open","token":"` + goodToken + `"}`,
+		`{"op":"version"}`,
+		`{"op":"list","vault":"` + vaultA + `"}`,
+		`{"op":"read","vault":"` + vaultA + `","item":"` + itemLogin + `","fields":["username"]}`,
+	} {
+		if answer := s.ask(request); answer["ok"] != true || answer["proof"] != true {
+			t.Fatalf("a number the helper fetched itself is a proof: %v", answer)
+		}
+	}
+	world.mutex.Lock()
+	world.calls = nil
+	world.mutex.Unlock()
+	for _, request := range []string{
+		`{"op":"read","vault":"` + vaultA + `","item":"` + itemLogin + `","fields":["username"],"proven":14}`,
+		`{"op":"item","vault":"` + vaultA + `","item":"` + itemLogin + `","proven":14}`,
+	} {
+		answer := s.ask(request)
+		if answer["ok"] != true || answer["proof"] != false || answer["content_version"] != float64(14) || answer["requests"] != float64(1) {
+			t.Fatalf("a handed number costs no version and is no proof: %v", answer)
+		}
+	}
+	world.mutex.Lock()
+	calls := strings.Join(world.calls, " ")
+	world.mutex.Unlock()
+	if calls != "item item" {
+		t.Fatalf("calls: %q", calls)
+	}
+	s.to.Close()
+	s.ended(exitEnded)
+}
+
+// A helper that has no list for the number handed over lists once, under that number.
+func TestAProvenNumberWithoutAListListsOnce(t *testing.T) {
+	world := newWorld()
+	s := begin(t, world, nil)
+	s.open()
+	world.mutex.Lock()
+	world.calls = nil
+	world.mutex.Unlock()
+	request := `{"op":"read","vault":"` + vaultA + `","item":"` + itemLogin + `","fields":["username"],"proven":14}`
+	if answer := s.ask(request); answer["proof"] != false || answer["requests"] != float64(2) {
+		t.Fatalf("first: %v", answer)
+	}
+	if answer := s.ask(request); answer["proof"] != false || answer["requests"] != float64(1) {
+		t.Fatalf("second: %v", answer)
+	}
+	world.mutex.Lock()
+	calls := strings.Join(world.calls, " ")
+	world.mutex.Unlock()
+	if calls != "entries item item" {
+		t.Fatalf("calls: %q", calls)
+	}
+	// An entry that is not in the list of that number is not asked for.
+	wantCode(t, s.ask(`{"op":"read","vault":"`+vaultA+`","item":"`+itemGone+`","fields":["username"],"proven":14}`), codeNotFound)
+	s.to.Close()
+	s.ended(exitEnded)
+}
+
+// A number only ever goes up: one below what the helper has seen is not taken, so that a list read
+// under 15 is never filed again under 14.
+func TestANumberBelowTheOneKnownIsNotTaken(t *testing.T) {
+	world := newWorld()
+	s := begin(t, world, nil)
+	s.open()
+	world.mutex.Lock()
+	world.vaults[0].ContentVersion = 15
+	world.mutex.Unlock()
+	if s.ask(`{"op":"list","vault":"` + vaultA + `"}`)["content_version"] != float64(15) {
+		t.Fatal("the list is read under 15")
+	}
+	world.mutex.Lock()
+	world.calls = nil
+	world.mutex.Unlock()
+	answer := s.ask(`{"op":"read","vault":"` + vaultA + `","item":"` + itemLogin + `","fields":["username"],"proven":14}`)
+	if answer["ok"] != true || answer["content_version"] != float64(15) || answer["proof"] != true || answer["requests"] != float64(2) {
+		t.Fatalf("the helper reads the number itself and says the higher one: %v", answer)
+	}
+	world.mutex.Lock()
+	calls := strings.Join(world.calls, " ")
+	world.mutex.Unlock()
+	if calls != "vaults item" {
+		t.Fatalf("the list of 15 is kept and not read again: %q", calls)
+	}
+	s.to.Close()
+	s.ended(exitEnded)
+}
+
+// 12 hours after its start the helper takes no new request, also when it was never idle.
+func TestItEndsAtItsLastHourThoughNeverIdle(t *testing.T) {
+	s := begin(t, newWorld(), func(srv *server) { srv.ageEnd, srv.idleEnd = 200*time.Millisecond, time.Hour })
+	s.open()
+	started, answered := time.Now(), 0
+	for time.Since(started) < 3*time.Second {
+		s.next++
+		s.send(fmt.Sprintf(`{"id":%d,"op":"version"}`, s.next))
+		if _, err := readFrame(s.from, maxAnswerBytes); err != nil {
+			break // it has ended
+		}
+		answered++
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.ended(exitEnded)
+	if took := time.Since(started); answered < 3 || took < 150*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("answered %d requests and ended after %v", answered, took)
+	}
+}
+
 func TestItemGoneIsNotFoundAndTheHelperGoesOn(t *testing.T) {
 	s := begin(t, newWorld(), nil)
 	s.open()
@@ -796,6 +910,10 @@ func TestBrokenRequestsEndTheHelper(t *testing.T) {
 		"no fields":         {true, `{"id":2,"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":[]}`},
 		"double field":      {true, `{"id":2,"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":["a","a"]}`},
 		"control in field":  {true, `{"id":2,"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":["a\u0000"]}`},
+		"proven on list":    {true, `{"id":2,"op":"list","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","proven":14}`},
+		"proven on version": {true, `{"id":2,"op":"version","proven":14}`},
+		"proven, no number": {true, `{"id":2,"op":"item","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","proven":"14"}`},
+		"proven, negative":  {true, `{"id":2,"op":"item","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","proven":-1}`},
 		"bad vault form":    {false, `{"id":1,"op":"open","token":"` + goodToken + `","vault":"Avibe Test"}`},
 	}
 	for name, test := range cases {
@@ -805,7 +923,11 @@ func TestBrokenRequestsEndTheHelper(t *testing.T) {
 				s.open()
 			}
 			s.send(test.body)
-			wantCode(t, s.receive(), codeFailed)
+			answer := s.receive()
+			wantCode(t, answer, codeFailed)
+			if answer["requests"] != float64(0) {
+				t.Fatalf("nothing is asked of 1Password for a request that is not one: %v", answer)
+			}
 			s.ended(exitBroken)
 		})
 	}

@@ -106,6 +106,7 @@ type vaultAnswer struct {
 
 type openAnswer struct {
 	head
+	Proof    bool          `json:"proof"`
 	Protocol int           `json:"protocol"`
 	MayWrite *bool         `json:"may_write"` // null in protocol 1: the SDK does not tell
 	Vaults   []vaultAnswer `json:"vaults"`
@@ -113,6 +114,7 @@ type openAnswer struct {
 
 type versionAnswer struct {
 	head
+	Proof  bool          `json:"proof"`
 	Vaults []vaultAnswer `json:"vaults"`
 }
 
@@ -126,6 +128,7 @@ type entryAnswer struct {
 
 type listAnswer struct {
 	head
+	Proof          bool          `json:"proof"`
 	ContentVersion uint32        `json:"content_version"`
 	Title          string        `json:"title"`
 	Entries        []entryAnswer `json:"entries"`
@@ -151,6 +154,7 @@ type itemBody struct {
 
 type itemAnswer struct {
 	head
+	Proof          bool     `json:"proof"`
 	ContentVersion uint32   `json:"content_version"`
 	Item           itemBody `json:"item"`
 }
@@ -169,6 +173,7 @@ type valueAnswer struct {
 
 type readAnswer struct {
 	head
+	Proof          bool          `json:"proof"`
 	ContentVersion uint32        `json:"content_version"`
 	ItemVersion    uint32        `json:"item_version"`
 	Values         []valueAnswer `json:"values"`
@@ -194,6 +199,9 @@ type helper struct {
 	// entry is archived is its habit, not a promise. So nothing is read by an id that the list of
 	// the vault's present version lacks.
 	active map[string]activeList
+	// seen: the highest content version this helper knows of each vault. A number only ever goes up:
+	// one that avault hands over is taken only if it is not below this.
+	seen map[string]uint32
 }
 
 func (h *helper) fail(code string) *failure {
@@ -245,6 +253,9 @@ func (h *helper) present(ctx context.Context, client backend) (map[string]vaultI
 	for _, vault := range vaults {
 		if h.bound[vault.ID] {
 			present[vault.ID] = vault
+			if vault.ContentVersion > h.seen[vault.ID] {
+				h.seen[vault.ID] = vault.ContentVersion
+			}
 		}
 	}
 	for id := range h.active {
@@ -425,7 +436,11 @@ func (h *helper) open(ctx context.Context, token string, vaults []string) reply 
 		return h.failLast(codeVaultGone)
 	}
 	h.client, h.token, h.bound, h.active = client, token, bound, map[string]activeList{}
-	return &openAnswer{head: head{OK: true}, Protocol: protocolVersion, Vaults: vaultAnswers(present)}
+	h.seen = make(map[string]uint32, len(present))
+	for id, vault := range present {
+		h.seen[id] = vault.ContentVersion
+	}
+	return &openAnswer{head: head{OK: true}, Proof: true, Protocol: protocolVersion, Vaults: vaultAnswers(present)}
 }
 
 func (h *helper) version(ctx context.Context) reply {
@@ -436,7 +451,7 @@ func (h *helper) version(ctx context.Context) reply {
 	if len(present) == 0 {
 		return h.gone(present)
 	}
-	return &versionAnswer{head: head{OK: true}, Vaults: vaultAnswers(present)}
+	return &versionAnswer{head: head{OK: true}, Proof: true, Vaults: vaultAnswers(present)}
 }
 
 func stamp(when time.Time) string { return when.UTC().Format(time.RFC3339) }
@@ -463,22 +478,29 @@ func (h *helper) listed(ctx context.Context, vault vaultInfo, itemID string) (bo
 	return h.active[vault.ID].ids[itemID], nil
 }
 
-// vaultNow reads the versions first, for every request that reads from a vault: what is read belongs
-// to a version proven BEFORE it was read.
-func (h *helper) vaultNow(ctx context.Context, vaultID string) (vaultInfo, *failure) {
+// vaultNow gives the version a reading request stands under: what is read belongs to a version
+// proven BEFORE it was read. Either avault hands over the number it holds as proven, and then
+// 1Password is not asked (the answer is no proof: it only repeats what avault believes). Or the
+// helper reads the versions itself, first, and that is a proof. A handed number below one this
+// helper has seen is not taken: the helper reads for itself.
+func (h *helper) vaultNow(ctx context.Context, vaultID string, proven *uint32) (vault vaultInfo, proof bool, failed *failure) {
+	if proven != nil && *proven >= h.seen[vaultID] {
+		h.seen[vaultID] = *proven
+		return vaultInfo{ID: vaultID, ContentVersion: *proven}, false, nil
+	}
 	present, err := h.present(ctx, h.client)
 	if err != nil {
-		return vaultInfo{}, h.later(ctx, err, "", "")
+		return vaultInfo{}, false, h.later(ctx, err, "", "")
 	}
 	vault, has := present[vaultID]
 	if !has {
-		return vaultInfo{}, h.gone(present)
+		return vaultInfo{}, false, h.gone(present)
 	}
-	return vault, nil
+	return vault, true, nil
 }
 
 func (h *helper) list(ctx context.Context, vaultID string) reply {
-	vault, failed := h.vaultNow(ctx, vaultID)
+	vault, _, failed := h.vaultNow(ctx, vaultID, nil)
 	if failed != nil {
 		return failed
 	}
@@ -491,7 +513,7 @@ func (h *helper) list(ctx context.Context, vaultID string) reply {
 		return h.fail(codeTooLarge)
 	}
 	answer := &listAnswer{
-		head:           head{OK: true},
+		head: head{OK: true}, Proof: true,
 		ContentVersion: vault.ContentVersion, Title: cut(vault.Title, maxVaultTitleBytes),
 		Entries: make([]entryAnswer, 0, len(entries)),
 	}
@@ -507,26 +529,27 @@ func (h *helper) list(ctx context.Context, vaultID string) reply {
 	return answer
 }
 
-// activeItem reads one item, and only if it is among the vault's active entries.
-func (h *helper) activeItem(ctx context.Context, vaultID string, itemID string) (vaultInfo, itemInfo, *failure) {
-	vault, failed := h.vaultNow(ctx, vaultID)
+// activeItem reads one item, and only if it is among the vault's active entries. It says under
+// which version, and whether that version is a proof (read from 1Password for this request).
+func (h *helper) activeItem(ctx context.Context, vaultID string, itemID string, proven *uint32) (vaultInfo, bool, itemInfo, *failure) {
+	vault, proof, failed := h.vaultNow(ctx, vaultID, proven)
 	if failed != nil {
-		return vaultInfo{}, itemInfo{}, failed
+		return vaultInfo{}, false, itemInfo{}, failed
 	}
 	if listed, failed := h.listed(ctx, vault, itemID); failed != nil {
-		return vaultInfo{}, itemInfo{}, failed
+		return vaultInfo{}, false, itemInfo{}, failed
 	} else if !listed {
-		return vaultInfo{}, itemInfo{}, h.fail(codeNotFound)
+		return vaultInfo{}, false, itemInfo{}, h.fail(codeNotFound)
 	}
 	item, err := call(h, func() (itemInfo, error) { return h.client.Item(ctx, vaultID, itemID) })
 	if err != nil {
-		return vaultInfo{}, itemInfo{}, h.later(ctx, err, vaultID, itemID)
+		return vaultInfo{}, false, itemInfo{}, h.later(ctx, err, vaultID, itemID)
 	}
-	return vault, item, nil
+	return vault, proof, item, nil
 }
 
-func (h *helper) item(ctx context.Context, vaultID string, itemID string) reply {
-	vault, item, failed := h.activeItem(ctx, vaultID, itemID)
+func (h *helper) item(ctx context.Context, vaultID string, itemID string, proven *uint32) reply {
+	vault, proof, item, failed := h.activeItem(ctx, vaultID, itemID, proven)
 	if failed != nil {
 		return failed
 	}
@@ -548,16 +571,16 @@ func (h *helper) item(ctx context.Context, vaultID string, itemID string) reply 
 			Type: field.Type, Empty: field.Value == "",
 		})
 	}
-	return &itemAnswer{head: head{OK: true}, ContentVersion: vault.ContentVersion, Item: body}
+	return &itemAnswer{head: head{OK: true}, Proof: proof, ContentVersion: vault.ContentVersion, Item: body}
 }
 
-func (h *helper) read(ctx context.Context, vaultID string, itemID string, fields []string) reply {
-	vault, item, failed := h.activeItem(ctx, vaultID, itemID)
+func (h *helper) read(ctx context.Context, vaultID string, itemID string, fields []string, proven *uint32) reply {
+	vault, proof, item, failed := h.activeItem(ctx, vaultID, itemID, proven)
 	if failed != nil {
 		return failed
 	}
 	answer := &readAnswer{
-		head:           head{OK: true},
+		head: head{OK: true}, Proof: proof,
 		ContentVersion: vault.ContentVersion, ItemVersion: item.Version,
 		Values: make([]valueAnswer, 0, len(fields)),
 	}
