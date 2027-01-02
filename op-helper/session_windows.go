@@ -23,8 +23,8 @@ const (
 	writeLimit = 20 * time.Second
 )
 
-// DurationSinceBoot includes suspension. The independent supervisor also
-// covers a blocked synchronous pipe, including a client that never reads.
+// DurationSinceBoot includes suspension. The independent supervisor covers
+// the session; a named peer's own I/O deadline instead cancels just its I/O.
 type limits struct {
 	sync.Mutex
 	started, last, deadline time.Duration
@@ -177,7 +177,7 @@ func (s *windowsSession) serveWindows() int {
 		}
 		return exitUnsafe
 	}
-	defer pipe.Close()
+	defer windows.CloseHandle(pipe.h)
 	channel, _ := b.handshake(os.Stdin, os.Stdout, false)
 	if channel == nil || !channel.expect(os.Stdin, `{"id":1,"op":"open"}`) {
 		return exitBroken
@@ -202,8 +202,7 @@ func (s *windowsSession) serveWindows() int {
 	return s.listen(pipe)
 }
 
-func (s *windowsSession) listen(pipe *os.File) int {
-	h := windows.Handle(pipe.Fd())
+func (s *windowsSession) listen(pipe *namedPipe) int {
 	firstBy := windows.DurationSinceBoot() + writeLimit
 	for {
 		now := windows.DurationSinceBoot()
@@ -217,12 +216,12 @@ func (s *windowsSession) listen(pipe *os.File) int {
 		if !s.limits.phase(now, wait, false, false) {
 			return exitEnded
 		}
-		err := windows.ConnectNamedPipe(h, nil)
-		switch err {
+		switch pipe.connect() {
 		case nil, windows.ERROR_PIPE_CONNECTED:
-			if !s.limits.phase(windows.DurationSinceBoot(), proofLimit, false, false) {
+			if !s.limits.phase(windows.DurationSinceBoot(), wait, false, false) {
 				return exitEnded
 			}
+			pipe.deadline = windows.DurationSinceBoot() + proofLimit
 			if s.connection(pipe) {
 				return exitEnded
 			}
@@ -230,22 +229,23 @@ func (s *windowsSession) listen(pipe *os.File) int {
 		default:
 			return exitBroken
 		}
-		if windows.DisconnectNamedPipe(h) != nil {
+		if windows.DisconnectNamedPipe(pipe.h) != nil {
 			return exitBroken
 		}
 	}
 }
 
 // A bad proof closes only this connection. No diagnostic or provider request.
-func (s *windowsSession) connection(pipe *os.File) bool {
+func (s *windowsSession) connection(pipe *namedPipe) bool {
 	channel, end := s.binding.handshake(pipe, pipe, true)
 	if channel == nil {
 		return end
 	}
 	for {
-		if !s.limits.phase(windows.DurationSinceBoot(), writeLimit, false, false) {
+		if !s.limits.phase(windows.DurationSinceBoot(), 0, false, false) {
 			return true
 		}
+		pipe.deadline = windows.DurationSinceBoot() + writeLimit
 		frame, err := channel.receive(pipe, 1, maxRequestBytes)
 		if err != nil {
 			return s.binding.Once != ""
@@ -259,8 +259,11 @@ func (s *windowsSession) connection(pipe *os.File) bool {
 		if !s.perform(channel, pipe, req) {
 			// Don't discard the last sealed error while the client is
 			// reading it. The supervisor also bounds this flush.
-			_ = windows.FlushFileBuffers(windows.Handle(pipe.Fd()))
+			_ = windows.FlushFileBuffers(pipe.h)
 			return true
+		}
+		if pipe.failed {
+			return s.binding.Once != ""
 		}
 	}
 }
@@ -287,7 +290,14 @@ func (s *windowsSession) perform(channel *records, out io.Writer, req request) b
 	if late {
 		answer = s.helper.fail(codeUnreachable)
 	}
-	if answer == nil || !s.limits.phase(windows.DurationSinceBoot(), writeLimit, true, false) {
+	pipe, named := out.(*namedPipe)
+	sendLimit := writeLimit
+	if named {
+		pipe.deadline = windows.DurationSinceBoot() + writeLimit
+		// A stalled writer is cancelled by the pipe, not the session alarm.
+		sendLimit += time.Second
+	}
+	if answer == nil || !s.limits.phase(windows.DurationSinceBoot(), sendLimit, true, false) {
 		return false
 	}
 	count := s.helper.way.read().requests
@@ -299,11 +309,16 @@ func (s *windowsSession) perform(channel *records, out io.Writer, req request) b
 		body, err = json.Marshal(answer)
 	}
 	defer wipe(body)
-	if err != nil || channel.send(out, body) != nil || late {
+	if err != nil {
 		return false
 	}
-	if f, failed := answer.(*failure); failed && (req.Op == "open" || f.ends()) {
+	sendErr := channel.send(out, body)
+	if f, failed := answer.(*failure); late || (failed && (req.Op == "open" || f.ends())) {
 		return false
 	}
-	return s.limits.phase(windows.DurationSinceBoot(), writeLimit, false, true)
+	if named {
+		// An abandoned answer is never replayed and does not reset idle.
+		return s.limits.phase(windows.DurationSinceBoot(), 0, false, sendErr == nil)
+	}
+	return sendErr == nil && s.limits.phase(windows.DurationSinceBoot(), writeLimit, false, true)
 }

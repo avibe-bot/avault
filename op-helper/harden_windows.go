@@ -72,7 +72,7 @@ func (b *binding) pipeName(sid string) string {
 	return name
 }
 
-func (b *binding) claim() (*os.File, error) {
+func (b *binding) claim() (*namedPipe, error) {
 	sid, sd, err := userSecurity()
 	if err != nil {
 		return nil, err
@@ -84,11 +84,11 @@ func (b *binding) claim() (*os.File, error) {
 	var sa windows.SecurityAttributes
 	sa.Length = uint32(unsafe.Sizeof(sa))
 	sa.SecurityDescriptor = sd
-	h, err := windows.CreateNamedPipe(name, windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+	h, err := windows.CreateNamedPipe(name, windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_FIRST_PIPE_INSTANCE|windows.FILE_FLAG_OVERLAPPED,
 		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT|windows.PIPE_REJECT_REMOTE_CLIENTS,
 		1, 65536, 65536, 0, &sa)
 	if err != nil {
 		return nil, err
 	}
-	return os.NewFile(uintptr(h), "source"), nil
+	return &namedPipe{h: h}, nil
 }

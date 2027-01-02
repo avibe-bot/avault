@@ -313,7 +313,10 @@ bound set, a repeated record and an otherwise valid record in the wrong phase.
 - On the named pipe allow only `version`, `list`, `item` and `read`. No `open`, token, `vaults`
   or `proven`. Serialize calls. Check the bound vault and active item as above, always obtain a
   fresh version, and require `proof:true` on success. Read the item anew on every use. Normal
-  disconnect ends just that connection; a private helper ends after its one authenticated use
+  disconnect ends just that connection. A stalled named peer (5 seconds for the proof or
+  20 seconds for the next record or reply transfer) loses only that connection, not the shared
+  session. Cancel and drain its outstanding pipe I/O before taking another peer; no retry,
+  provider request or idle renewal on its behalf. A private helper ends after its one authenticated use
   (one connection, possibly several requests), also on client loss. A partial answer, provider
   error or timeout is never an invitation to replay the operation.
 - On a **new named connection only**, the four bytes `END1` instead of `OPW1` mean exit without
