@@ -62,6 +62,20 @@ func startPlatform() int {
 	return runWindows(sdkConnect, nil)
 }
 
+// Windows' resolver needs SystemRoot. Reconstruct it from the OS, never
+// from launcher-supplied environment data.
+func windowsEnvironment() error {
+	keepOnlyProxyVariables()
+	root, err := windows.GetSystemWindowsDirectory()
+	if err != nil {
+		return err
+	}
+	if root == "" {
+		return windows.ERROR_PATH_NOT_FOUND
+	}
+	return os.Setenv("SystemRoot", root)
+}
+
 func runWindows(connect connector, way *gate) int {
 	start := windows.DurationSinceBoot()
 	if harden() != nil {
@@ -71,7 +85,9 @@ func runWindows(connect connector, way *gate) int {
 	if err != nil || lifetime == nil {
 		return exitUnsafe
 	}
-	keepOnlyProxyVariables()
+	if windowsEnvironment() != nil {
+		return exitUnsafe
+	}
 	if way == nil {
 		way = installGate()
 	}
@@ -218,10 +234,13 @@ func (s *windowsSession) listen(pipe *namedPipe) int {
 		}
 		switch pipe.connect() {
 		case nil, windows.ERROR_PIPE_CONNECTED:
-			if !s.limits.phase(windows.DurationSinceBoot(), wait, false, false) {
+			if !s.limits.phase(windows.DurationSinceBoot(), 0, false, false) {
 				return exitEnded
 			}
 			pipe.deadline = windows.DurationSinceBoot() + proofLimit
+			if s.binding.Once != "" {
+				pipe.deadline = min(pipe.deadline, firstBy)
+			}
 			if s.connection(pipe) {
 				return exitEnded
 			}

@@ -37,11 +37,16 @@ func TestWindowsChild(t *testing.T) {
 			world.items[itemLogin].Fields[1].Value += "+"
 		}
 	}
-	checkSilence := os.Getenv("AVAULT_TEST_SILENCE") == "yes"
+	trace := os.Getenv("AVAULT_TEST_TRACE")
+	if trace != "" {
+		// A reply larger than the pipe buffer lets the parent disconnect
+		// after the length word, while the write is still in progress.
+		world.items[itemLogin].Fields[1].Value = strings.Repeat("x", 200000)
+	}
 	status := runWindows(world.connect, world.way)
-	if checkSilence {
+	if trace != "" {
 		world.mutex.Lock()
-		if strings.Join(world.calls, ",") != "connect,vaults,vaults" {
+		if strings.Join(world.calls, ",") != trace {
 			status = 9
 		}
 		world.mutex.Unlock()
@@ -65,6 +70,11 @@ func check(t *testing.T, err error) {
 
 func launchTest(t *testing.T, b binding) *child {
 	t.Helper()
+	return launchWithTrace(t, b, "")
+}
+
+func launchWithTrace(t *testing.T, b binding, trace string) *child {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWindowsChild$")
@@ -75,8 +85,8 @@ func launchTest(t *testing.T, b binding) *child {
 	check(t, windows.SetHandleInformation(windows.Handle(read.Fd()), windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT))
 	cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(read.Fd())}}
 	cmd.Env = []string{"AVAULT_OP_TEST_CHILD=yes", "AVAULT_OP_LIFETIME=" + strconv.FormatUint(uint64(read.Fd()), 10)}
-	if t.Name() == "TestWindowsSilentClientKeepsSession" {
-		cmd.Env = append(cmd.Env, "AVAULT_TEST_SILENCE=yes")
+	if trace != "" {
+		cmd.Env = append(cmd.Env, "AVAULT_TEST_TRACE="+trace)
 	}
 	in, err := cmd.StdinPipe()
 	check(t, err)
@@ -298,9 +308,27 @@ func TestWindowsPrivateUseAndServiceLoss(t *testing.T) {
 	c.ended(t, exitEnded)
 }
 
+func TestWindowsCancelledReplyKeepsSession(t *testing.T) {
+	b := testBinding()
+	c := launchWithTrace(t, b, "connect,vaults,vaults,entries,item,vaults")
+	c.open(t, &b)
+	f := dial(t, b)
+	p := hello(t, b, f, f)
+	p.take(t)
+	p.send(t, `{"id":1,"op":"read","vault":"`+vaultA+`","item":"`+itemLogin+`","fields":["password"]}`)
+	var header [4]byte
+	_, err := io.ReadFull(f, header[:])
+	check(t, err)
+	if binary.BigEndian.Uint32(header[:]) <= 65536 {
+		t.Fatal("short cancellation fixture")
+	}
+	check(t, f.Close())
+	checkStillOpen(t, b, c)
+}
+
 func TestWindowsSilentClientKeepsSession(t *testing.T) {
 	b := testBinding()
-	c := launchTest(t, b)
+	c := launchWithTrace(t, b, "connect,vaults,vaults")
 	c.open(t, &b)
 	// Freeze in the middle of a hello, then after both proofs. Neither is a use.
 	f := dial(t, b)
@@ -311,20 +339,25 @@ func TestWindowsSilentClientKeepsSession(t *testing.T) {
 	p := hello(t, b, f, f)
 	p.take(t)
 	noReply(t, f)
-	// The same child still answers. Its complete fake SDK trace, checked at
-	// exit, must contain only the initial open and this single version request.
-	f = dial(t, b)
-	p = hello(t, b, f, f)
+	checkStillOpen(t, b, c)
+}
+
+// The same child must answer; at exit check the complete SDK trace, including
+// that no retry or new open came between the disconnect and this version.
+func checkStillOpen(t *testing.T, b binding, c *child) {
+	t.Helper()
+	f := dial(t, b)
+	p := hello(t, b, f, f)
 	p.take(t)
 	p.send(t, `{"id":1,"op":"version"}`)
 	var answer versionAnswer
 	check(t, json.Unmarshal(p.take(t), &answer))
 	if !answer.OK || !answer.Proof || answer.Requests != 1 {
-		t.Fatal("session lost after silence")
+		t.Fatal("session lost after disconnect")
 	}
 	f.Close()
 	f = dial(t, b)
-	_, err = f.Write([]byte("END1"))
+	_, err := f.Write([]byte("END1"))
 	check(t, err)
 	c.ended(t, exitEnded)
 }

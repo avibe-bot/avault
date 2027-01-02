@@ -28,7 +28,8 @@ and nothing to its error output. What it answers is a fixed code, never the SDK'
 - It empties its own environment, keeping exactly `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`,
   `http_proxy`, `NO_PROXY`, `no_proxy`. avault gives it nothing else in the first place. (A proxy
   setting with a password in it is readable by other programs of the same user for the moment before
-  the hardening above, as in every program started with one.)
+  the hardening above, as in every program started with one.) On Windows, after clearing, restore
+  `SystemRoot` for name resolution from `GetSystemWindowsDirectory`, never from the inherited value.
 - Every HTTP request of the SDK goes through one gate of ours: `https` only, and only to a host under
   `1password.com`, `1password.ca` or `1password.eu`. The gate counts every request and notes what came
   back; that is how the codes below are told apart, and how Avibe counts against the day's limit.
@@ -313,7 +314,8 @@ bound set, a repeated record and an otherwise valid record in the wrong phase.
 - On the named pipe allow only `version`, `list`, `item` and `read`. No `open`, token, `vaults`
   or `proven`. Serialize calls. Check the bound vault and active item as above, always obtain a
   fresh version, and require `proof:true` on success. Read the item anew on every use. Normal
-  disconnect ends just that connection. A stalled named peer (5 seconds for the proof or
+  disconnect, including a failed reply write, ends just that connection unless the operation was
+  late or terminal. A stalled named peer (5 seconds for the proof or
   20 seconds for the next record or reply transfer) loses only that connection, not the shared
   session. Cancel and drain its outstanding pipe I/O before taking another peer; no retry,
   provider request or idle renewal on its behalf. A private helper ends after its one authenticated use
