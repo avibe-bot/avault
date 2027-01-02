@@ -1,18 +1,35 @@
-//! Agent-only external source custody. Metadata is projected from typed
-//! replies; only run, fetch and totp can consume field material.
+//! External source custody. Metadata is projected from typed replies;
+//! only run, fetch and totp can consume field material.
+#[cfg(unix)]
 mod cache;
+#[cfg(unix)]
 mod process;
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod tests;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Usage;
+#[cfg(windows)]
+pub(crate) use windows::{exchange, Keys};
 mod wire;
+#[cfg(unix)]
 use crate::{AgentShared, ApprovalContextInput, BlindBox, BlindBoxContext, TotpOutput};
 use avault_core::external_source::{valid_provider_id, valid_source, SourceEnvelope};
+#[cfg(unix)]
 pub(crate) use cache::{Batch, Cache};
+#[cfg(unix)]
 use cache::{Flight, Slot};
-use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde::Deserialize;
+use serde::Serialize;
+#[cfg(unix)]
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
+#[cfg(unix)]
 use wire::{Client, Request};
+#[cfg(unix)]
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Code>;
@@ -20,9 +37,11 @@ type Result<T> = std::result::Result<T, Code>;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Code {
     Unreachable,
+    #[cfg(unix)]
     #[serde(rename = "unreachable")]
     Deadline,
     Busy,
+    #[cfg(unix)]
     MemoryLimit,
     TokenRefused,
     Revoked,
@@ -34,17 +53,25 @@ pub(crate) enum Code {
     // Protocol violation, not a retryable provider failure. Expose no detail.
     #[serde(rename = "failed")]
     InvalidVaultSet,
+    #[cfg(unix)]
     #[serde(rename = "failed")]
     PipeEnded,
+    #[cfg(unix)]
     #[serde(rename = "failed")]
     Truncated,
+    #[cfg(windows)]
+    PipeUntrusted,
+    #[cfg(windows)]
+    SessionUnavailable,
     Failed,
     HelperUnavailable,
     CannotOpen,
     WrongKind,
     NotToFile,
+    #[cfg(unix)]
     KeychainAuthorizationRequired,
 }
+#[cfg(unix)]
 impl Code {
     fn fatal(self) -> bool {
         matches!(
@@ -67,6 +94,7 @@ impl std::fmt::Display for Code {
 }
 impl std::error::Error for Code {}
 
+#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct Usage<'a> {
     peer: Option<&'a std::os::unix::net::UnixStream>,
@@ -77,6 +105,7 @@ pub(crate) struct Usage<'a> {
     pub active: bool,
     pub source_verb: bool,
 }
+#[cfg(unix)]
 impl<'a> Usage<'a> {
     fn check_peer(&self) -> Result<()> {
         if self
@@ -192,6 +221,7 @@ impl<'a> Usage<'a> {
     }
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 enum Verb {
@@ -221,6 +251,7 @@ enum Verb {
     Forget { source_id: String },
 }
 
+#[cfg(unix)]
 pub(crate) fn dispatch(
     frame: &[u8],
     agent: &AgentShared,
@@ -309,6 +340,7 @@ pub(crate) fn dispatch(
     crate::agent_ok(result)
 }
 
+#[cfg(unix)]
 fn connect(
     agent: &AgentShared,
     usage: &mut Usage,
@@ -421,6 +453,7 @@ pub(crate) fn valid_field(field: &str) -> bool {
     (1..=128).contains(&field.len()) && !field.chars().any(char::is_control)
 }
 
+#[cfg(unix)]
 pub(crate) fn totp(
     agent: &AgentShared,
     usage: &mut Usage,

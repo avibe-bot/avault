@@ -133,6 +133,29 @@ jobs:
       - run: go mod verify
       - run: go vet ./...
       - run: go test -count=1 -timeout=3m ./...
+      - name: Exercise the pinned Windows CLI with the offline Go test peer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'source-pair'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls $root /setowner "*$sid"
+          if ($LASTEXITCODE) { throw 'Cannot set pair owner' }
+          icacls $root /inheritance:r /grant:r "*${sid}:(OI)(CI)F"
+          if ($LASTEXITCODE) { throw 'Cannot set pair permissions' }
+          $peer = Join-Path $root 'peer.exe'
+          go test -c -o $peer .
+          if ($LASTEXITCODE) { throw 'Cannot compile test peer' }
+          $pin = (Get-FileHash $peer -Algorithm SHA256).Hash.ToLowerInvariant()
+          Move-Item $peer (Join-Path $root "avault-op-$($pin.Substring(0,12)).exe")
+          Set-Location $env:GITHUB_WORKSPACE
+          $env:AVAULT_OP_HELPER_SHA256 = $pin
+          $env:AVAULT_PAIR_TEST = $root
+          $env:AVAULT_PAIR_TEST_SID = $sid
+          cargo build --locked --bin avault
+          if ($LASTEXITCODE) { throw 'Pinned test build failed' }
+          Copy-Item target/debug/avault.exe $root
+          cargo test --locked -p avault-cli --test windows_source -- --ignored --exact windows_service_interop
       - name: Compile Windows arm64 without publishing
         run: |
           $env:GOARCH = 'arm64'

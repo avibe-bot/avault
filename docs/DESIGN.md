@@ -1726,15 +1726,42 @@ object on stdin and returns a single result frame as above (1 MiB each).
 Use `source.connect`, `source.list`, `source.item`, `source.status` and
 `source.forget`, plus `deliver.run`, `deliver.fetch` and `totp` with the same
 source inputs and delivery policy. Refuse `deliver.inject` with `not_to_file`.
-No raw `read` verb.
-Keep a run's command streams separate from its control result. No grant
-substitution: reject Protected inputs and grant ids here. Existing local-only
-paths do not change. `probe:false` authenticates locally, reports unknown
+No raw `read` verb. No grant substitution: reject Protected inputs and grant
+ids here. Existing local-only paths do not change.
+
+The JSON stream is delimited by EOF. For `deliver.run` the caller passes the
+write end of a separate, concurrently drained anonymous pipe in its explicit
+handle list (`AVAULT_SOURCE_RESULT`, decimal handle); only the control result
+goes there. The child inherits the command's normal stdout and stderr, not the
+control handle or stdin. Other exchanges return JSON on stdout. A private use
+wraps the ordinary request as `{"once":{"<source>":"<suffix>"},"request":{}}`.
+Only the service passes a lifetime handle (`AVAULT_OP_LIFETIME`); it cannot be
+used with `deliver.run`. Launch returns the new child's `pid` for exit tracking.
+An ensure result has `started:false` for an authenticated existing helper,
+otherwise `started:true`, `pid` and `once` (null for a shared launch).
+`source.forget` optionally takes the private `once` suffix with `source_id`.
+`source.challenge` takes `source_id` and `approval`, returning `public_key`,
+`fingerprint` and `protected_receiver` (standard base64); `source.connect`
+requires that last field in addition to the Unix inputs.
+
+`probe:false` authenticates locally, reports unknown
 observations and zero held values; `probe:true` reads a fresh version. Always
 read each selected item afresh, grouping fields of one item for one use only.
 Keep the vault binding, active-item, typed projection and TOTP checks above.
 No timer contacts 1Password. Use measured counts, since even a read can cost
 an extra list after a change.
+
+A successful `totp` read too near the boundary returns **only**
+`{"next_period":<Unix seconds>}` as its result, never the expiring code.
+That client has disconnected. Retire any private helper. The command waits
+cancellably until that instant (zero if passed; reject waits over 60 seconds,
+allow 25 ms boundary margin), holding no connection or service lock. Cancellation
+ends the use without another start. Recheck the same authorized source, ask
+the service to ensure it again under the ordinary rules, then read once with
+`after_wait:true` and the original minimum. No third attempt, no replay on
+error. A shared helper needs no new open. If private twice, there are two
+separate launches and two reads: meter every frame exactly once and retain
+both starts in the aggregate `one_shot_sources`, not a union across exchanges.
 
 - Only the service invokes a launch-capable exchange. In addition to connect,
   `{"type":"source.ensure","envelope":{}}` prepares a current source for use;
@@ -1758,8 +1785,8 @@ an extra list after a change.
   `failed`, never a downgrade or an automatic replay.
 - Report `requests` and `requests_by_source` on successes **and failures**,
   including startup and private use. Charge each exchange once; add a top-level
-  `one_shot_sources` array of the affected source ids (unique, sorted; empty
-  otherwise). The service accounts for its own opens; clients account for
+  `one_shot_sources` array of the affected source ids (unique and sorted per
+  frame; empty otherwise). The service accounts for its own opens; clients account for
   their own replies. Do not replay a possibly dispatched delivery.
 - `source.forget` needs only the id, not an openable token. Fence new starts
   and cancel pending work before retirement; end the old helper on disconnect,

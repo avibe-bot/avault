@@ -1,0 +1,19 @@
+{
+  "note": "Outer envelope only. Counting bytes stand in for the opaque DPAPI blob.",
+  "aad_utf8": "{\"domain\":\"avault:external-source:aad:v1\",\"provider\":\"onepassword\",\"scheme\":\"machine-dpapi-aesgcm-v1\",\"source\":\"00112233445566778899aabbccddeeff\",\"vaults\":[\"abcdefghijklmnopqrstuvwxyz\",\"zzzzzzzzzzzzzzzzzzzzzzzzzz\"],\"version\":1}",
+  "plaintext_hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7",
+  "envelope": {
+    "v": 1,
+    "domain": "external-source",
+    "provider": "onepassword",
+    "scheme": "machine-dpapi-aesgcm-v1",
+    "source": "00112233445566778899aabbccddeeff",
+    "vaults": [
+      "abcdefghijklmnopqrstuvwxyz",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzz"
+    ],
+    "ciphertext": "wM6y85hlVfe2psx9SMxESX371GL7XVT6GHlc4NwLDwMumcwJOkB3Ni3WM3R1ye3ELrYtdCSzL5w=",
+    "nonce": "oKGio6Slpqeoqaqr",
+    "wrap_meta": "{\"v\":1,\"scheme\":\"machine-dpapi-aesgcm-v1\",\"wrapped_dek\":\"N9VWbCogzinKnyADPtXapq3JJdMj0hZbnH9g5m31obphpHcNxQvCzypaj2StgdGy\",\"dek_nonce\":\"rK2ur7CxsrO0tba3\"}"
+  }
+}
