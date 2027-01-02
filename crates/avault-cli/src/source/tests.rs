@@ -1292,3 +1292,156 @@ fn source_unpinned_build_is_inert() {
         assert_eq!(error["requests"], 0);
     }
 }
+
+// Exercise a real resident delivery. The child checks every selected field
+// without writing any values to a file, diagnostic or stdout.
+fn many_fields(accounts: usize, fields: usize) -> Value {
+    let mut secrets = Vec::new();
+    let mut checks = Vec::new();
+    for account in 0..accounts {
+        let id = format!("{account:032x}");
+        let env = json!(
+            SourceEnvelope::seal(&MASTER, &id, &[VAULT.into(), OTHER.into()], TOKEN).unwrap()
+        );
+        for field in 0..fields {
+            let name = format!("FIELD_{account}_{field}");
+            let mut secret = input(&env, &format!("field{field}"));
+            secret["env"] = json!(name);
+            secret["name"] = json!(name);
+            secrets.push(secret);
+            checks.push(format!("test \"${name}\" = synthetic-field"));
+        }
+    }
+    json!({"type":"deliver.run","command":["/bin/sh","-c",checks.join(" && ")],"secrets":secrets})
+}
+
+// Set the limit only in a fresh process: other tests also own locked
+// pages. This runs under the normal cargo test job, including Linux CI.
+#[test]
+fn source_memlock_64_kib_and_exhaustion() {
+    for limit in ["64", "0"] {
+        let status = Command::new("/bin/bash")
+            .args(["--noprofile", "--norc", "-c",
+                r#"ulimit -l "$1" && exec "$2" --exact source::tests::source_memlock_child --nocapture"#,
+                "memlock", limit])
+            .arg(std::env::current_exe().unwrap())
+            .env("TEST_SOURCE_MEMLOCK", limit)
+            .status().unwrap();
+        assert!(status.success(), "memlock limit {limit} KiB");
+    }
+}
+
+#[test]
+fn source_memlock_child() {
+    let Ok(limit) = std::env::var("TEST_SOURCE_MEMLOCK") else {
+        return;
+    };
+    if limit == "0" {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), Arc::default());
+        let env = env();
+        let reply = rpc(&agent, run(&env, "password"));
+        assert_eq!(reply["code"], "memory_limit");
+        assert_eq!(reply["error"], "memory_limit");
+        assert_eq!(reply["requests"], 9);
+        assert!(reply.get("result").is_none());
+        let info = rpc(&agent, status(&env, false));
+        assert_eq!(info["result"]["vaults"][0]["held_values"], 0);
+        assert!(info["result"]["last_code"].is_null());
+        return;
+    }
+    assert_eq!(limit, "64");
+    for (accounts, fields) in [(1, 12), (3, 4), (3, 12)] {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), Arc::default());
+        let request = many_fields(accounts, fields);
+        let reply = rpc(&agent, request.clone());
+        assert_eq!(reply["result"]["exit_code"], 0);
+        assert_eq!(reply["requests"], accounts * 9);
+        let hit = rpc(&agent, request);
+        assert_eq!(hit["result"]["exit_code"], 0);
+        assert_eq!(hit["requests"], 0);
+        #[cfg(target_os = "linux")]
+        {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let locked = status
+                .lines()
+                .find_map(|s| s.strip_prefix("VmLck:"))
+                .unwrap();
+            let kib = locked
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            assert!((1..=64).contains(&kib));
+            println!("memlock 64 KiB: {accounts} x {fields} fields, locked {kib} KiB, cold and cached delivery OK");
+        }
+    }
+}
+
+#[test]
+fn source_disconnect_during_open_keeps_successful_helper_and_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let agent = fake(root, Arc::default());
+    let env = env();
+    let request = run(&env, "password");
+    fs::write(root.join("mode"), "pause:open").unwrap();
+    let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            crate::handle_agent_frame(
+                &serde_json::to_vec(&request).unwrap(),
+                &agent,
+                Some(&server),
+            )
+        });
+        wait_for(|| count(root, "paused") == 1);
+        drop(client);
+        wait_for(|| avault_store::unix_stream_peer_disconnected(&server));
+        fs::write(root.join("resume"), "").unwrap();
+        let reply: Value = serde_json::from_slice(&task.join().unwrap()).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["requests"], 8);
+    });
+    assert_eq!(count(root, "read"), 0);
+    let info = rpc(&agent, status(&env, false));
+    assert_eq!(info["result"]["last_code"], Value::Null);
+    assert_eq!(info["result"]["vaults"][0]["held_values"], 0);
+    fs::write(root.join("mode"), "").unwrap();
+    let next = rpc(&agent, request);
+    assert_eq!(next["result"]["exit_code"], 0);
+    assert_eq!(next["requests"], 1);
+    assert_eq!(count(root, "open"), 1);
+}
+
+#[test]
+fn source_held_values_need_no_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let agent = fake(root, Arc::default());
+    let env = env();
+    let mut other = two_accounts(&env);
+    assert_eq!(rpc(&agent, other.clone())["result"]["exit_code"], 0);
+    other["secrets"].as_array_mut().unwrap().truncate(1);
+    other["command"] = json!(["/bin/sh", "-c", "test \"$WORK\" = second-field"]);
+    fs::write(root.join("mode"), "pause:read").unwrap();
+    thread::scope(|scope| {
+        let work: Vec<_> = (0..16)
+            .map(|_| scope.spawn(|| rpc(&agent, run(&env, "other"))))
+            .collect();
+        wait_for(|| count(root, "paused") == 1);
+        wait_for_queue(&agent, 15);
+        // Neither a healthy account nor the busy one's own held values queue.
+        for request in [other, run(&env, "password")] {
+            let reply = rpc(&agent, request);
+            assert_eq!(reply["result"]["exit_code"], 0);
+            assert_eq!(reply["requests"], 0);
+        }
+        fs::write(root.join("resume"), "").unwrap();
+        for w in work {
+            assert_eq!(w.join().unwrap()["result"]["exit_code"], 0);
+        }
+    });
+}

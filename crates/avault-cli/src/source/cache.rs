@@ -5,9 +5,9 @@ use super::{
     wire::{self, Client, Request},
     Code, Result, Usage,
 };
-use crate::{AgentClock, AgentMasterCache, Engine, MasterKey, B64};
+use crate::{AgentClock, AgentMasterCache, Engine, B64};
 use avault_core::{external_source::SourceEnvelope, Sealed};
-use avault_store::BootInstant;
+use avault_store::{BootInstant, CacheKey, CacheKeyPool};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -22,12 +22,12 @@ pub(super) type Key = (String, String, String);
 pub(super) type Bytes = Zeroizing<Vec<u8>>;
 
 struct Held {
-    key: MasterKey,
+    key: CacheKey,
     sealed: Sealed,
     used: BootInstant,
 }
 impl Held {
-    fn new(encoded: &str, now: BootInstant) -> Result<Self> {
+    fn new(encoded: &str, now: BootInstant, slot: &Slot) -> Result<Self> {
         let mut bytes = Zeroizing::new(Vec::with_capacity(encoded.len()));
         B64.decode_vec(encoded, &mut bytes)
             .map_err(|_| Code::Failed)?;
@@ -37,9 +37,14 @@ impl Held {
         if bytes.is_empty() {
             return Err(Code::NotFound);
         }
-        let key = MasterKey::new_cache_key().map_err(|_| Code::Failed)?;
+        let key = slot
+            .lock()?
+            .keys
+            .generate()
+            .map_err(|_| Code::MemoryLimit)?;
         // A unique, never-persisted key per value. No user-provided AAD or fallback.
-        let sealed = avault_core::seal(key.as_bytes(), "avault:source-cache:v1", &bytes)
+        let sealed = key
+            .with_bytes(|k| avault_core::seal(k, "avault:source-cache:v1", &bytes))
             .map_err(|_| Code::Failed)?;
         Ok(Self {
             key,
@@ -48,7 +53,10 @@ impl Held {
         })
     }
     fn open(&self) -> Result<Bytes> {
-        avault_core::open_strict_name(self.key.as_bytes(), "avault:source-cache:v1", &self.sealed)
+        self.key
+            .with_bytes(|k| {
+                avault_core::open_strict_name(k, "avault:source-cache:v1", &self.sealed)
+            })
             .map_err(|_| Code::Failed)
     }
 }
@@ -69,6 +77,7 @@ struct State {
     stop: Option<Stop>,
     proofs: HashMap<String, (Option<u64>, BootInstant)>,
     last: Option<Code>,
+    keys: CacheKeyPool,
     held: HashMap<Key, Held>,
 }
 impl State {
@@ -378,6 +387,7 @@ impl<'a> Flight<'a> {
         };
         let mut client = Client::new(process, env.source(), started);
         self.slot.lock()?.stop = Some(client.process.stop.clone());
+        usage.check_peer()?;
         let asked = (self.cache.clock)();
         client.used = asked;
         let reply = client.open(usage, &token, Some(env.vaults())).map_err(|e| {
@@ -462,6 +472,9 @@ impl<'a> Flight<'a> {
         request: Request<'_>,
         asked: BootInstant,
     ) -> Result<Frame> {
+        // Disconnection is not a provider result. In particular keep a
+        // successful open when the caller disappeared during that exchange.
+        usage.check_peer()?;
         let named = request.vault();
         let client = self.client.as_mut().ok_or(Code::Failed)?;
         if client.expired(asked) {
@@ -622,7 +635,11 @@ impl<'a> Flight<'a> {
             let mut values = Vec::new();
             for (value, field) in reply.values.iter().zip(fields) {
                 value.check(field, false)?;
-                let held = Held::new(value.value.ok_or(Code::Failed)?, (self.cache.clock)())?;
+                let held = Held::new(
+                    value.value.ok_or(Code::Failed)?,
+                    (self.cache.clock)(),
+                    self.slot,
+                )?;
                 values.push(((vault.to_owned(), item.to_owned(), field.to_owned()), held));
             }
             let mut s = self.slot.lock()?;
@@ -737,8 +754,12 @@ impl Cache {
         env: &SourceEnvelope,
         keys: &[Key],
     ) -> Result<Batch> {
-        let _permit = self.admit(usage)?;
         let slot = self.slot(master, env)?;
+        // A value held under a live proof asks nobody and needs no place.
+        if let Some(hit) = self.snapshot(&slot, keys)? {
+            return Ok(hit);
+        }
+        let _permit = self.admit(usage)?;
         self.fill_slot(master, usage, &slot, keys)
     }
 

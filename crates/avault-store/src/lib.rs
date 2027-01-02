@@ -40,6 +40,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(unix)]
+mod cache_keys;
+#[cfg(unix)]
+pub use cache_keys::{CacheKey, CacheKeyPool};
+#[cfg(unix)]
 mod clock;
 #[cfg(unix)]
 pub use clock::BootInstant;
@@ -227,18 +231,9 @@ impl MasterKey {
     /// fail closed when the OS will not pin another page: never cache unlocked.
     #[cfg(unix)]
     pub fn new_cache_key() -> anyhow::Result<Self> {
-        let page = LockedKeyPage::new_zeroed()?;
-        // Safety: this dedicated aligned allocation is live until key drop;
-        // mlock changes residency only, and LockedKeyPage balances it on drop.
-        if unsafe { libc::mlock(page.as_ptr().cast(), page.len()) } != 0 {
-            anyhow::bail!("could not lock cache key");
-        }
-        #[cfg(target_os = "linux")]
-        // Safety: the page is private, page aligned and owned by this key.
-        unsafe {
-            libc::madvise(page.as_ptr() as *mut _, page.len(), libc::MADV_DONTDUMP);
-        }
-        let mut key = Self { page };
+        let mut key = Self {
+            page: LockedKeyPage::new_cache()?,
+        };
         OsRng.fill_bytes(key.as_mut_bytes());
         Ok(key)
     }
@@ -266,6 +261,22 @@ struct LockedKeyPage {
 }
 
 impl LockedKeyPage {
+    #[cfg(unix)]
+    fn new_cache() -> anyhow::Result<Self> {
+        let page = Self::new_zeroed()?;
+        // Safety: this dedicated aligned allocation is live until page drop;
+        // mlock changes residency only, and LockedKeyPage balances it on drop.
+        if unsafe { libc::mlock(page.as_ptr().cast(), page.len()) } != 0 {
+            anyhow::bail!("could not lock cache key");
+        }
+        #[cfg(target_os = "linux")]
+        // Safety: the page is private, page aligned and owned by this allocation.
+        unsafe {
+            libc::madvise(page.as_ptr() as *mut _, page.len(), libc::MADV_DONTDUMP);
+        }
+        Ok(page)
+    }
+
     fn new_zeroed() -> anyhow::Result<Self> {
         let page = system_page_size();
         let layout =
