@@ -70,6 +70,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn is_the_clock_that_goes_on_in_sleep() {
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(CLOCK, libc::CLOCK_MONOTONIC_RAW); // CLOCK_UPTIME_RAW stands still
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(CLOCK, libc::CLOCK_BOOTTIME); // CLOCK_MONOTONIC stands still
+    }
+
+    #[test]
     fn runs_forward_and_measures_like_the_wall() {
         let (start, wall) = (BootInstant::now(), std::time::Instant::now());
         std::thread::sleep(Duration::from_millis(50));

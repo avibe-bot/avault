@@ -28,12 +28,12 @@ tempfile.workspace = true
 ureq.workspace = true
 url.workspace = true
 hex.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 k256.workspace = true
 aes-gcm.workspace = true
 hpke.workspace = true
-sha2.workspace = true
 ed25519-dalek.workspace = true
 bs58.workspace = true

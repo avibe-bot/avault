@@ -24,6 +24,30 @@ mod generate_secret;
 #[path = "support/system_secret_agent.rs"]
 mod system_secret_agent;
 
+#[test]
+fn source_helper_reports_the_build_pin_without_store_or_stdin() {
+    let root = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_avault"))
+        .args(["--store", "file-passphrase", "source", "helper"])
+        .env("AVAULT_HOME", root.path())
+        .env("AVAULT_OP_HELPER_SHA256", "a".repeat(64))
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty());
+    let pin = option_env!("AVAULT_OP_HELPER_SHA256").filter(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    });
+    let expected =
+        serde_json::json!({"sha256":pin,"file":pin.map(|s|format!("avault-op-{}",&s[..12]))});
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        expected
+    );
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
 fn avault() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_avault"));
     command.arg("--store").arg("file");

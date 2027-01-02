@@ -3,7 +3,13 @@
 //! One-shot CLI: control via argv/JSON, bulk blobs via stdin, results via stdout.
 
 mod browser_channel;
+#[cfg(unix)]
+mod delivery;
+#[cfg(unix)]
+use delivery::Delivery;
 mod mail;
+#[cfg(unix)]
+mod source;
 mod system;
 
 use anyhow::{anyhow, bail, Context};
@@ -131,6 +137,7 @@ USAGE:
     avault rebox < rebox-request.json
     avault rebox-key < rebox-key-request.json
     avault verify < verify-request.json
+    avault source helper
     avault agent [--store auto|keychain|tpm|file|file-passphrase] [--unlock] [--socket PATH] [--idle-timeout-secs SECS]
     avault version
 
@@ -232,6 +239,12 @@ fn run(args: Vec<OsString>) -> anyhow::Result<u8> {
         "rebox-key" => rebox_key_cmd(&args[1..], &config, &mut stdin),
         // Keyless: `verify` is not given the store selection, so it cannot reach a store.
         "verify" => verify_cmd(&args[1..], &mut stdin),
+        "source" if args.len() == 2 && args[1] == "helper" => {
+            let sha256 = op_helper_pin();
+            let file = sha256.map(op_helper_file);
+            println!("{}", serde_json::json!({"file":file,"sha256":sha256}));
+            Ok(0)
+        }
         "agent" => agent_cmd(&args[1..], &config, &mut stdin),
         #[cfg(unix)]
         "__agent-run-helper" => agent_run_helper_cmd(&args[1..], &mut stdin),
@@ -993,6 +1006,19 @@ fn agent_sign_operation_hash(scheme: &str, digest: &[u8; 32], ttl_secs: u64) -> 
     ])
 }
 
+// One source of truth for release verification and the resident launcher.
+fn op_helper_pin() -> Option<&'static str> {
+    option_env!("AVAULT_OP_HELPER_SHA256").filter(|sum| {
+        sum.len() == 64
+            && sum
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
+}
+fn op_helper_file(pin: &str) -> String {
+    format!("avault-op-{}", &pin[..12])
+}
+
 fn deliver_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> anyhow::Result<u8> {
     let Some(subcmd) = args.first().and_then(|s| s.to_str()) else {
         bail!("missing deliver subcommand");
@@ -1041,8 +1067,10 @@ fn deliver_run_cmd(
         let secrets = vec![EnvSecretInput {
             name: run_options.name,
             env: run_options.env_name,
-            tier: SecretTier::Standard,
-            envelope: sealed,
+            material: Material::Local {
+                tier: SecretTier::Standard,
+                envelope: sealed,
+            },
             totp: false,
             min_ttl_secs: None,
             dek_blindbox: None,
@@ -1059,9 +1087,8 @@ fn deliver_run_cmd(
 struct EnvSecretInput {
     name: String,
     env: String,
-    #[serde(default = "default_secret_tier")]
-    tier: SecretTier,
-    envelope: Sealed,
+    #[serde(flatten)]
+    material: Material,
     #[serde(default)]
     totp: bool,
     #[serde(default)]
@@ -1075,13 +1102,12 @@ struct EnvSecretInput {
 #[derive(Debug, Deserialize)]
 struct NamedSecretInput {
     name: String,
-    #[serde(default = "default_secret_tier")]
-    tier: SecretTier,
     #[serde(default)]
     env: Option<String>,
     #[serde(default)]
     key: Option<String>,
-    envelope: Sealed,
+    #[serde(flatten)]
+    material: Material,
     #[serde(default)]
     totp: bool,
     #[serde(default)]
@@ -1093,12 +1119,10 @@ struct NamedSecretInput {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TotpRequest {
     name: String,
-    #[serde(default = "default_secret_tier")]
-    tier: SecretTier,
-    envelope: Sealed,
+    #[serde(flatten)]
+    material: Material,
     #[serde(default)]
     min_ttl_secs: Option<u64>,
     #[serde(default)]
@@ -1118,9 +1142,8 @@ struct TotpOutput {
 #[derive(Debug, Deserialize)]
 struct FetchInput {
     name: String,
-    #[serde(default = "default_secret_tier")]
-    tier: SecretTier,
-    envelope: Sealed,
+    #[serde(flatten)]
+    material: Material,
     #[serde(default)]
     dek_blindbox: Option<BlindBox>,
     #[serde(default)]
@@ -1133,6 +1156,50 @@ struct FetchInput {
 enum SecretTier {
     Standard,
     Protected,
+}
+
+// Flatten this closed union into each delivery input. Each arm rejects any
+// leftover keys, including an explicit null or a second arm's fields.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Material {
+    Local {
+        #[serde(default = "default_secret_tier")]
+        tier: SecretTier,
+        envelope: Sealed,
+    },
+    // Non-Unix one-shot builds parse this arm only to refuse it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Source {
+        #[serde(rename = "tier")]
+        _tier: SourceTier,
+        source_envelope: Box<avault_core::external_source::SourceEnvelope>,
+        vault_id: String,
+        item_id: String,
+        field_id: String,
+    },
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SourceTier {
+    Source,
+}
+impl std::fmt::Debug for Material {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<delivery input>")
+    }
+}
+impl Material {
+    fn one_shot(&self) -> anyhow::Result<&Sealed> {
+        match self {
+            Self::Local {
+                tier: SecretTier::Standard,
+                envelope,
+            } => Ok(envelope),
+            Self::Local { .. } => bail!("one-shot delivery is standard-tier only"),
+            Self::Source { .. } => bail!("agent_required"),
+        }
+    }
 }
 
 fn default_secret_tier() -> SecretTier {
@@ -1384,11 +1451,11 @@ fn totp_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> any
     let raw = read_json_input(input, "failed to read totp JSON from stdin")?;
     let request: TotpRequest =
         serde_json::from_slice(raw.as_slice()).context("totp JSON is invalid")?;
-    ensure_one_shot_standard_tier(request.tier)?;
+    let envelope = request.material.one_shot()?;
     validate_totp_min_ttl(request.min_ttl_secs, None)?;
     let plaintext = open_one_shot_secret(
         &request.name,
-        &request.envelope,
+        envelope,
         request.dek_blindbox.as_ref(),
         request.approval.as_ref(),
         &unlock,
@@ -2233,6 +2300,18 @@ fn agent_run_helper_cmd(args: &[OsString], input: &mut impl Read) -> anyhow::Res
     Err(err).context("failed to exec child command")
 }
 
+// macOS has no pipe2: another resident spawn must not slip between
+// creating a helper pipe and marking both ends close-on-exec. Never
+// hold this lock for the pipe exchange or the lifetime of the child.
+#[cfg(unix)]
+fn spawn_resident_child(command: &mut Command) -> io::Result<std::process::Child> {
+    #[cfg(target_os = "macos")]
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(target_os = "macos")]
+    let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn()
+}
+
 #[cfg(unix)]
 fn spawn_agent_run_helper(
     command: &[OsString],
@@ -2244,16 +2323,25 @@ fn spawn_agent_run_helper(
     }
     let exe = env::current_exe().context("failed to locate avault helper")?;
     let mut helper = Command::new(exe);
+    #[cfg(not(test))]
     helper
         .arg("__agent-run-helper")
         .arg("--stdin-null")
         .arg("--")
-        .args(command)
+        .args(command);
+    // The unit-test executable starts libtest rather than main. Enter the
+    // same run-helper command there, still sending values only over its pipe.
+    #[cfg(test)]
+    helper
+        .args(["--exact", "source::tests::run_bridge", "--nocapture"])
+        .env("TEST_RUN_COMMAND", serde_json::to_string(command)?);
+    helper
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .process_group(0);
-    let mut child = helper.spawn().context("failed to spawn agent run helper")?;
+    let mut child =
+        spawn_resident_child(&mut helper).context("failed to spawn agent run helper")?;
     let write_result = match child.stdin.as_mut() {
         Some(stdin) => write_agent_run_helper_frame(stdin, &opened),
         None => Err(anyhow!("failed to open agent run helper stdin")),
@@ -2375,9 +2463,11 @@ fn open_env_secrets(
 ) -> anyhow::Result<Vec<OpenedEntry>> {
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
+    for secret in &secrets {
+        secret.material.one_shot()?;
+    }
     let master = load_existing_master_from_unlock(unlock)?;
     for secret in secrets {
-        ensure_one_shot_standard_tier(secret.tier)?;
         validate_shell_name(&secret.env, "env var name")?;
         if !seen.insert(secret.env.clone()) {
             bail!("duplicate env var name");
@@ -2389,7 +2479,7 @@ fn open_env_secrets(
         }
         let plaintext = open_one_shot_secret(
             &secret.name,
-            &secret.envelope,
+            secret.material.one_shot()?,
             secret.dek_blindbox.as_ref(),
             secret.approval.as_ref(),
             unlock,
@@ -2446,13 +2536,6 @@ fn reject_one_shot_protected_fields(
     Ok(())
 }
 
-fn ensure_one_shot_standard_tier(tier: SecretTier) -> anyhow::Result<()> {
-    if tier != SecretTier::Standard {
-        bail!("one-shot delivery is standard-tier only");
-    }
-    Ok(())
-}
-
 impl Zeroize for OpenedSecret {
     fn zeroize(&mut self) {
         self.plaintext.zeroize();
@@ -2472,12 +2555,12 @@ fn deliver_fetch_cmd(
     let input = read_json_input(input, "failed to read deliver fetch JSON from stdin")?;
     let fetch: FetchInput =
         serde_json::from_slice(input.as_slice()).context("deliver fetch JSON is invalid")?;
-    ensure_one_shot_standard_tier(fetch.tier)?;
-    let (_url, is_loopback) = validate_fetch_input(&fetch)?;
+    let envelope = fetch.material.one_shot()?;
+    let (_url, is_loopback) = validate_fetch_input(&fetch.request)?;
 
     let mut secret = open_one_shot_secret(
         &fetch.name,
-        &fetch.envelope,
+        envelope,
         fetch.dek_blindbox.as_ref(),
         fetch.approval.as_ref(),
         &unlock,
@@ -2496,20 +2579,20 @@ fn deliver_fetch_cmd(
     Ok(exit_code)
 }
 
-fn validate_fetch_input(fetch: &FetchInput) -> anyhow::Result<(Url, bool)> {
-    let url = Url::parse(&fetch.request.url).context("fetch url is invalid")?;
+fn validate_fetch_input(request: &FetchRequest) -> anyhow::Result<(Url, bool)> {
+    let url = Url::parse(&request.url).context("fetch url is invalid")?;
     let is_loopback = is_loopback_url(&url);
     validate_fetch_url(&url)?;
-    validate_allowed_fetch_host(&url, &fetch.request.allowed_hosts)?;
-    validate_fetch_method(&fetch.request.method)?;
-    for (name, value) in &fetch.request.headers {
+    validate_allowed_fetch_host(&url, &request.allowed_hosts)?;
+    validate_fetch_method(&request.method)?;
+    for (name, value) in &request.headers {
         validate_header(name, value)?;
     }
-    match &fetch.request.inject {
-        FetchInject::Bearer => reject_header_conflict(&fetch.request.headers, "Authorization")?,
+    match &request.inject {
+        FetchInject::Bearer => reject_header_conflict(&request.headers, "Authorization")?,
         FetchInject::Header { name } => {
             validate_header_name(name)?;
-            reject_header_conflict(&fetch.request.headers, name)?;
+            reject_header_conflict(&request.headers, name)?;
         }
         FetchInject::Query { name } => {
             validate_query_name(name)?;
@@ -2821,9 +2904,11 @@ fn open_named_secrets(
 ) -> anyhow::Result<Vec<OpenedEntry>> {
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
+    for secret in &secrets {
+        secret.material.one_shot()?;
+    }
     let master = load_existing_master_from_unlock(unlock)?;
     for secret in secrets {
-        ensure_one_shot_standard_tier(secret.tier)?;
         let target_name = secret
             .key
             .or(secret.env)
@@ -2839,7 +2924,7 @@ fn open_named_secrets(
         }
         let plaintext = open_one_shot_secret(
             &secret.name,
-            &secret.envelope,
+            secret.material.one_shot()?,
             secret.dek_blindbox.as_ref(),
             secret.approval.as_ref(),
             unlock,
@@ -4359,6 +4444,7 @@ struct AgentShared {
     keypair: BlindBoxKeypair,
     state: Mutex<AgentState>,
     master: AgentMasterCache,
+    sources: source::Cache,
     shutting_down: AtomicBool,
     critical_commits: AtomicUsize,
     active_run_children: AtomicUsize,
@@ -4391,6 +4477,7 @@ impl AgentShared {
             keypair,
             state: Mutex::new(AgentState::new(idle_timeout)),
             master: AgentMasterCache::new(source, idle_timeout),
+            sources: source::Cache::default(),
             shutting_down: AtomicBool::new(false),
             critical_commits: AtomicUsize::new(0),
             active_run_children: AtomicUsize::new(0),
@@ -4442,6 +4529,7 @@ impl AgentShared {
     /// Periodic maintenance on the listener thread. Takes only short locks.
     fn purge(&self) -> anyhow::Result<()> {
         self.state()?.purge();
+        self.sources.purge();
         self.master.purge()
     }
 
@@ -4455,6 +4543,7 @@ impl AgentShared {
         state.shutting_down = true;
         state.grants.clear();
         drop(state);
+        self.sources.close();
         self.master.close();
     }
 }
@@ -4554,13 +4643,11 @@ enum AgentRequest {
 
 #[cfg(unix)]
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AgentTotpRequest {
-    grant_id: String,
+    grant_id: Option<String>,
     name: String,
-    #[serde(default = "default_secret_tier")]
-    tier: SecretTier,
-    envelope: Sealed,
+    #[serde(flatten)]
+    material: Material,
     #[serde(default)]
     min_ttl_secs: Option<u64>,
     #[serde(default, rename = "context")]
@@ -4602,7 +4689,7 @@ struct AgentDekInput {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentRunDeliverRequest {
-    grant_id: String,
+    grant_id: Option<String>,
     command: Vec<String>,
     secrets: Vec<EnvSecretInput>,
     #[serde(default, rename = "context")]
@@ -4613,7 +4700,7 @@ struct AgentRunDeliverRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentFetchDeliverRequest {
-    grant_id: String,
+    grant_id: Option<String>,
     auth: AgentAuthSecretInput,
     request: FetchRequest,
     #[serde(default, rename = "context")]
@@ -4622,19 +4709,17 @@ struct AgentFetchDeliverRequest {
 
 #[cfg(unix)]
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AgentAuthSecretInput {
     name: String,
-    #[serde(default = "default_secret_tier")]
-    tier: SecretTier,
-    envelope: Sealed,
+    #[serde(flatten)]
+    material: Material,
 }
 
 #[cfg(unix)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentInjectDeliverRequest {
-    grant_id: String,
+    grant_id: Option<String>,
     path: PathBuf,
     #[serde(default = "default_inject_format")]
     format: String,
@@ -4719,7 +4804,14 @@ fn run_agent(options: AgentOptions, input: &mut impl Read) -> anyhow::Result<u8>
     listener
         .set_nonblocking(true)
         .context("failed to configure agent socket")?;
-    let agent = Arc::new(AgentShared::new(keypair, source, options.idle_timeout));
+    let mut shared = AgentShared::new(keypair, source, options.idle_timeout);
+    shared.sources.set_runtime(
+        options
+            .socket_path
+            .parent()
+            .context("missing agent runtime directory")?,
+    );
+    let agent = Arc::new(shared);
     let admission = AgentAdmission::new(MAX_AGENT_CONNECTIONS);
 
     loop {
@@ -5057,9 +5149,15 @@ fn handle_agent_frame(
     }
     let response = system::agent::dispatch(frame, agent).and_then(|system| match system {
         Some(bytes) => Ok(bytes),
-        None => Ok(Zeroizing::new(serde_json::to_vec(
-            &handle_agent_frame_inner(frame, agent, peer_stream)?,
-        )?)),
+        None => {
+            let mut usage = source::Usage::classify(frame, peer_stream);
+            let result = if usage.source_verb {
+                source::dispatch(frame, agent, &mut usage)
+            } else {
+                handle_agent_frame_inner(frame, agent, peer_stream, &mut usage)
+            };
+            usage.finish(result)
+        }
     });
     response.unwrap_or_else(|err| {
         Zeroizing::new(
@@ -5074,9 +5172,15 @@ fn handle_agent_frame_inner(
     frame: &[u8],
     agent: &AgentShared,
     peer_stream: Option<&UnixStream>,
+    usage: &mut source::Usage,
 ) -> anyhow::Result<serde_json::Value> {
-    let request: AgentRequest =
-        serde_json::from_slice(frame).map_err(|_| anyhow!("agent frame JSON is invalid"))?;
+    let request: AgentRequest = serde_json::from_slice(frame).map_err(|_| {
+        if usage.active {
+            source::Code::Failed.into()
+        } else {
+            anyhow!("agent frame JSON is invalid")
+        }
+    })?;
     match request {
         AgentRequest::Pubkey => agent_ok(PubkeyOutput {
             public_key: agent.keypair.public_key_b64(),
@@ -5214,13 +5318,11 @@ fn handle_agent_frame_inner(
             if peer_stream.is_some_and(avault_store::unix_stream_peer_disconnected) {
                 bail!("agent client disconnected before delivery");
             }
-            let scope = grant_key_from_id(grant_id)?;
-            let needs_standard_master = secrets.iter().any(|s| s.tier == SecretTier::Standard);
-            let entries =
-                open_with_grant(agent, &scope, needs_standard_master, |grant, master| {
-                    open_env_secrets_for_agent(secrets, grant, master)
-                })?;
+            let delivery =
+                Delivery::prepare(agent, usage, grant_id, secrets.iter().map(|s| &s.material))?;
+            let entries = delivery.open(agent, |keys| open_env_secrets_for_agent(secrets, keys))?;
             let opened = materialize_opened_entries(entries)?;
+            delivery.hand_over(agent, peer_stream)?;
             let command: Vec<OsString> = command.into_iter().map(OsString::from).collect();
             let exit_code =
                 run_agent_child_with_opened_env(&command, opened, true, agent, peer_stream)?;
@@ -5233,31 +5335,13 @@ fn handle_agent_frame_inner(
                 request,
                 _context: _,
             } = request;
-            let fetch = FetchInput {
-                name: auth.name,
-                tier: auth.tier,
-                envelope: auth.envelope,
-                dek_blindbox: None,
-                approval: None,
-                request,
-            };
-            let (_url, is_loopback) = validate_fetch_input(&fetch)?;
-            let scope = grant_key_from_id(grant_id)?;
-            let FetchInput {
-                name,
-                tier,
-                envelope,
-                request,
-                ..
-            } = fetch;
-            let mut secret = open_with_grant(
-                agent,
-                &scope,
-                tier == SecretTier::Standard,
-                |grant, master| {
-                    open_agent_secret(&name, tier, &envelope, grant, master).context("open failed")
-                },
-            )?;
+            let (_url, is_loopback) = validate_fetch_input(&request)?;
+            let delivery = Delivery::prepare(agent, usage, grant_id, [&auth.material])?;
+            let mut secret = delivery.open(agent, |keys| {
+                keys.value(&auth.name, &auth.material)
+                    .context("open failed")
+            })?;
+            delivery.hand_over(agent, peer_stream)?;
             let output = execute_fetch_request(request, &mut secret, is_loopback)
                 .context("fetch request failed")?;
             secret.zeroize();
@@ -5271,14 +5355,12 @@ fn handle_agent_frame_inner(
                 secrets,
                 _context: _,
             } = request;
-            let scope = grant_key_from_id(grant_id)?;
             reject_agent_named_one_shot_fields(&secrets)?;
             let format = validate_inject_request(&secrets, &format)?;
-            let needs_standard_master = secrets.iter().any(|s| s.tier == SecretTier::Standard);
+            let delivery =
+                Delivery::prepare(agent, usage, grant_id, secrets.iter().map(|s| &s.material))?;
             let entries =
-                open_with_grant(agent, &scope, needs_standard_master, |grant, master| {
-                    open_named_secrets_for_agent(secrets, grant, master)
-                })?;
+                delivery.open(agent, |keys| open_named_secrets_for_agent(secrets, keys))?;
             let mut opened = materialize_opened_entries(entries)?;
             let mut rendered = render_inject_file(&opened, &format)?;
             opened.zeroize();
@@ -5287,6 +5369,7 @@ fn handle_agent_frame_inner(
                 rendered.zeroize();
                 bail!("agent is shutting down");
             };
+            delivery.hand_over(agent, peer_stream)?;
             avault_store::atomic_write_secret_file(&path, rendered.as_slice())
                 .context("failed to write inject file")?;
             drop(_commit_guard);
@@ -5315,24 +5398,42 @@ fn handle_agent_frame_inner(
             let AgentTotpRequest {
                 grant_id,
                 name,
-                tier,
-                envelope,
+                material,
                 min_ttl_secs,
                 _context: _,
             } = request;
-            let scope = grant_key_from_id(grant_id)?;
             validate_totp_min_ttl(min_ttl_secs, None)?;
-            let spec = open_with_grant(
-                agent,
-                &scope,
-                tier == SecretTier::Standard,
-                |grant, master| {
-                    let plaintext = open_agent_secret(&name, tier, &envelope, grant, master)
-                        .with_context(|| format!("open failed for {name}"))?;
-                    parse_totp_entry(plaintext, min_ttl_secs)
-                        .with_context(|| format!("invalid TOTP seed for {name}"))
-                },
-            )?;
+            if let Material::Source {
+                source_envelope,
+                vault_id,
+                item_id,
+                field_id,
+                ..
+            } = &material
+            {
+                usage.active = true;
+                let output = source::totp(
+                    agent,
+                    usage,
+                    source_envelope,
+                    vault_id,
+                    item_id,
+                    field_id,
+                    min_ttl_secs,
+                )?;
+                if let Some(id) = grant_id {
+                    agent.state()?.get_live_grant(&grant_key_from_id(id)?)?;
+                }
+                return agent_ok(output);
+            }
+            let delivery = Delivery::prepare(agent, usage, grant_id, [&material])?;
+            let spec = delivery.open(agent, |keys| {
+                let plaintext = keys
+                    .value(&name, &material)
+                    .with_context(|| format!("open failed for {name}"))?;
+                parse_totp_entry(plaintext, min_ttl_secs)
+                    .with_context(|| format!("invalid TOTP seed for {name}"))
+            })?;
             let output = compute_totp_now(spec, min_ttl_secs)?;
             agent_ok(output)
         }
@@ -5384,12 +5485,14 @@ fn grant_key_from_id(grant_id: String) -> anyhow::Result<GrantKey> {
 #[cfg(unix)]
 fn open_env_secrets_for_agent(
     secrets: Vec<EnvSecretInput>,
-    grant: &GrantEntry,
-    standard_master: Option<&MasterKey>,
+    keys: &delivery::Keys<'_>,
 ) -> anyhow::Result<Vec<OpenedEntry>> {
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
     for secret in secrets {
+        if secret.totp && matches!(secret.material, Material::Source { .. }) {
+            return Err(source::Code::WrongKind.into());
+        }
         reject_agent_one_shot_secret_fields(
             secret.dek_blindbox.as_ref(),
             secret.approval.as_ref(),
@@ -5403,14 +5506,9 @@ fn open_env_secrets_for_agent(
         } else if secret.min_ttl_secs.is_some() {
             bail!("min_ttl_secs is only valid when totp is true");
         }
-        let plaintext = open_agent_secret(
-            &secret.name,
-            secret.tier,
-            &secret.envelope,
-            grant,
-            standard_master,
-        )
-        .with_context(|| format!("open failed for {}", secret.name))?;
+        let plaintext = keys
+            .value(&secret.name, &secret.material)
+            .with_context(|| format!("open failed for {}", secret.name))?;
         if secret.totp {
             let spec = parse_totp_entry(plaintext, secret.min_ttl_secs)
                 .with_context(|| format!("invalid TOTP seed for {}", secret.name))?;
@@ -5432,12 +5530,14 @@ fn open_env_secrets_for_agent(
 #[cfg(unix)]
 fn open_named_secrets_for_agent(
     secrets: Vec<NamedSecretInput>,
-    grant: &GrantEntry,
-    standard_master: Option<&MasterKey>,
+    keys: &delivery::Keys<'_>,
 ) -> anyhow::Result<Vec<OpenedEntry>> {
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
     for secret in secrets {
+        if secret.totp && matches!(secret.material, Material::Source { .. }) {
+            return Err(source::Code::WrongKind.into());
+        }
         reject_agent_one_shot_secret_fields(
             secret.dek_blindbox.as_ref(),
             secret.approval.as_ref(),
@@ -5455,14 +5555,9 @@ fn open_named_secrets_for_agent(
         } else if secret.min_ttl_secs.is_some() {
             bail!("min_ttl_secs is only valid when totp is true");
         }
-        let plaintext = open_agent_secret(
-            &secret.name,
-            secret.tier,
-            &secret.envelope,
-            grant,
-            standard_master,
-        )
-        .with_context(|| format!("open failed for {}", secret.name))?;
+        let plaintext = keys
+            .value(&secret.name, &secret.material)
+            .with_context(|| format!("open failed for {}", secret.name))?;
         if secret.totp {
             let spec = parse_totp_entry(plaintext, secret.min_ttl_secs)
                 .with_context(|| format!("invalid TOTP seed for {}", secret.name))?;
@@ -5482,23 +5577,6 @@ fn open_named_secrets_for_agent(
 }
 
 #[cfg(unix)]
-fn open_agent_secret(
-    name: &str,
-    tier: SecretTier,
-    envelope: &Sealed,
-    grant: &GrantEntry,
-    standard_master: Option<&MasterKey>,
-) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    match tier {
-        SecretTier::Standard => {
-            let master = standard_master.context("standard-tier secret requires a master key")?;
-            avault_core::open(master.as_bytes(), name, envelope).context("envelope open failed")
-        }
-        SecretTier::Protected => open_secret_with_grant(name, envelope, grant),
-    }
-}
-
-#[cfg(unix)]
 fn reject_agent_one_shot_secret_fields(
     dek_blindbox: Option<&BlindBox>,
     approval: Option<&serde_json::Value>,
@@ -5512,6 +5590,9 @@ fn reject_agent_one_shot_secret_fields(
 #[cfg(unix)]
 fn reject_agent_env_one_shot_fields(secrets: &[EnvSecretInput]) -> anyhow::Result<()> {
     for secret in secrets {
+        if secret.totp && matches!(secret.material, Material::Source { .. }) {
+            return Err(source::Code::WrongKind.into());
+        }
         reject_agent_one_shot_secret_fields(
             secret.dek_blindbox.as_ref(),
             secret.approval.as_ref(),
@@ -5523,6 +5604,9 @@ fn reject_agent_env_one_shot_fields(secrets: &[EnvSecretInput]) -> anyhow::Resul
 #[cfg(unix)]
 fn reject_agent_named_one_shot_fields(secrets: &[NamedSecretInput]) -> anyhow::Result<()> {
     for secret in secrets {
+        if secret.totp && matches!(secret.material, Material::Source { .. }) {
+            return Err(source::Code::WrongKind.into());
+        }
         reject_agent_one_shot_secret_fields(
             secret.dek_blindbox.as_ref(),
             secret.approval.as_ref(),

@@ -223,6 +223,26 @@ impl MasterKey {
         Ok(key)
     }
 
+    /// Generate a memory-only cache key. Unlike a machine-store load this can
+    /// fail closed when the OS will not pin another page: never cache unlocked.
+    #[cfg(unix)]
+    pub fn new_cache_key() -> anyhow::Result<Self> {
+        let page = LockedKeyPage::new_zeroed()?;
+        // Safety: this dedicated aligned allocation is live until key drop;
+        // mlock changes residency only, and LockedKeyPage balances it on drop.
+        if unsafe { libc::mlock(page.as_ptr().cast(), page.len()) } != 0 {
+            anyhow::bail!("could not lock cache key");
+        }
+        #[cfg(target_os = "linux")]
+        // Safety: the page is private, page aligned and owned by this key.
+        unsafe {
+            libc::madvise(page.as_ptr() as *mut _, page.len(), libc::MADV_DONTDUMP);
+        }
+        let mut key = Self { page };
+        OsRng.fill_bytes(key.as_mut_bytes());
+        Ok(key)
+    }
+
     fn generate_locked() -> anyhow::Result<Self> {
         let mut key = Self::zeroed_locked()?;
         OsRng.fill_bytes(key.as_mut_bytes());

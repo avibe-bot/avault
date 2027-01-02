@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 mod blind_box;
 pub mod browser_channel;
 mod ed25519;
+pub mod external_source;
 mod generate_secret;
 mod hd;
 pub mod mail;
@@ -116,7 +117,7 @@ pub struct Sealed {
 }
 
 // Legacy readers ignored unrelated extra columns. Preserve that behavior but never silently
-// discard a system-domain declaration on the way into a user delivery/signing path.
+// discard a custody-domain declaration on the way into a user delivery/signing path.
 #[derive(Deserialize)]
 struct UserEnvelopeWire {
     ciphertext: String,
@@ -128,6 +129,9 @@ struct UserEnvelopeWire {
 impl TryFrom<UserEnvelopeWire> for Sealed {
     type Error = &'static str;
     fn try_from(wire: UserEnvelopeWire) -> Result<Self, Self::Error> {
+        if wire.domain.as_deref() == Some(external_source::DOMAIN) {
+            return Err("external source envelope is not a User Vault record");
+        }
         if wire.domain.as_deref() == Some("system") {
             return Err("system envelope is not a User Vault record");
         }
