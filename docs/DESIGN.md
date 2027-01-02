@@ -1694,7 +1694,9 @@ Response:
 - **Expiry.** The listener thread purges expired grants, consumed approval
   nonces, idle grants, and an idle master every poll interval (200 ms), and
   every use re-checks TTL and idle age, so expiry never depends on a request
-  arriving and never revives an idle grant. A `grant` is published atomically
+  arriving and never revives an idle grant. All of these lifetimes run on a
+  clock that counts the time the computer sleeps (`BootInstant`; `Instant`
+  stands still then on macOS and Linux). A `grant` is published atomically
   with consuming its approval nonces and resetting the idle clock, so
   maintenance cannot purge a grant whose nonces were already spent. A grant
   whose TTL or approval deadline passed while its DEKs were being opened is
