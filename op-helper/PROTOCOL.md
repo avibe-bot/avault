@@ -148,8 +148,8 @@ password history are not in it. At most 256 fields; more: `too_large`.
 
 How they are told apart, in this order, without reading the SDK's text:
 
-1. Our gate saw a request end without an HTTP answer or with a server error (5xx), or our deadline
-   passed: `unreachable`.
+1. Our gate saw a request end without a whole HTTP answer (none at all, or a connection that broke
+   while the answer was read) or with a server error (5xx), or our deadline passed: `unreachable`.
 2. The SDK's `RateLimitExceededError`, or our gate saw HTTP 429: `limit`.
 3. At `open`, the SDK's client does not start otherwise: `token_refused`.
 4. A later request failed otherwise. 1Password reports a revoked token to a running client as a plain
@@ -162,8 +162,10 @@ ends once the answer is written.
 
 ## End
 
-- End of input on its pipe: it exits at once with status 0, also in the middle of a request. This is
-  how avault ends it, and what happens when avault itself ends.
+- End of input on its pipe: it exits at once with status 0, also in the middle of a request and also
+  while an answer waits to be read. This is how avault ends it, and what happens when avault itself
+  ends.
+- An answer that avault does not read within 20 seconds: it exits with status 2.
 - 16 minutes without a request: it exits with status 0. A net under avault's own rule, not the rule.
 - Deadlines: one HTTP request 20 seconds; `open` 45 seconds in all; every other request 25 seconds in
   all. avault waits a little longer than that and then kills it.

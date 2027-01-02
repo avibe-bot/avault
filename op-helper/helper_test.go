@@ -90,6 +90,8 @@ func (n fakeNetwork) RoundTrip(request *http.Request) (*http.Response, error) {
 	switch state {
 	case "down":
 		return nil, errors.New(sdkText + " dial tcp: no route to host")
+	case "broken body":
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: brokenBody{}}, nil
 	case "401":
 		return answer(401)
 	case "429":
@@ -99,6 +101,13 @@ func (n fakeNetwork) RoundTrip(request *http.Request) (*http.Response, error) {
 	}
 	return answer(200)
 }
+
+type brokenBody struct{}
+
+func (brokenBody) Read([]byte) (int, error) {
+	return 0, errors.New(sdkText + " connection reset by peer")
+}
+func (brokenBody) Close() error { return nil }
 
 // ask is one HTTP request of the fake SDK.
 func (w *fakeWorld) ask(name string) error {
@@ -119,6 +128,9 @@ func (w *fakeWorld) ask(name string) error {
 	}
 	if response.StatusCode != 200 {
 		return fmt.Errorf("%s status %d", sdkText, response.StatusCode)
+	}
+	if _, err := io.ReadAll(response.Body); err != nil {
+		return errors.New(sdkText + " could not read the answer")
 	}
 	return planned
 }
@@ -215,7 +227,7 @@ func begin(t *testing.T, world *fakeWorld, tune func(*server)) *session {
 	srv := &server{
 		in: inRead, out: outWrite,
 		helper:     &helper{way: world.way, connect: world.connect},
-		openWithin: 2 * time.Second, otherWithin: 2 * time.Second, idleEnd: time.Minute,
+		openWithin: 2 * time.Second, otherWithin: 2 * time.Second, writeWithin: 2 * time.Second, idleEnd: time.Minute,
 	}
 	if tune != nil {
 		tune(srv)
@@ -675,6 +687,37 @@ func TestEndOfInputEndsAtOnceAlsoInTheMiddleOfARequest(t *testing.T) {
 	}
 }
 
+// avault ends the helper by closing its input. That must work also while an answer waits to be
+// taken: here nobody reads the helper's output.
+func TestEndOfInputEndsAlsoWhileAnAnswerIsNotTaken(t *testing.T) {
+	s := begin(t, newWorld(), nil)
+	s.send(`{"id":1,"op":"open","token":"` + goodToken + `"}`)
+	time.Sleep(60 * time.Millisecond)
+	started := time.Now()
+	s.to.Close()
+	s.ended(exitEnded)
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("ending took %v", took)
+	}
+}
+
+func TestAnAnswerNobodyTakesEndsTheHelper(t *testing.T) {
+	s := begin(t, newWorld(), func(srv *server) { srv.writeWithin = 80 * time.Millisecond })
+	s.send(`{"id":1,"op":"open","token":"` + goodToken + `"}`)
+	s.ended(exitBroken)
+}
+
+// The headers came and the connection broke while the body was read: no answer, not a refusal.
+func TestABrokenBodyIsUnreachableNotARefusal(t *testing.T) {
+	world := newWorld()
+	world.net = "broken body"
+	s := begin(t, world, nil)
+	wantCode(t, s.ask(`{"op":"open","token":"`+goodToken+`"}`), codeUnreachable)
+	s.goesOn()
+	s.to.Close()
+	s.ended(exitEnded)
+}
+
 func TestDeadlineAnswersUnreachableAndEnds(t *testing.T) {
 	world := newWorld()
 	s := begin(t, world, func(srv *server) { srv.otherWithin = 80 * time.Millisecond })
@@ -747,6 +790,8 @@ func TestOnlyProxyVariablesAreKept(t *testing.T) {
 			os.Setenv(name, value)
 		}
 	}()
+	// Whatever proxy this machine itself is behind must not decide the test.
+	os.Clearenv()
 	os.Setenv("HTTPS_PROXY", "http://proxy.example:8080")
 	os.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "must-go")
 	os.Setenv("HOME", "/somewhere")

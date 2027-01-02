@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,7 +22,7 @@ type gateNotes struct {
 	statuses   []int // HTTP statuses that were not 2xx, at most 8
 	retryAfter int   // seconds 1Password asked us to wait, -1 if it did not say
 	// Since the last mark:
-	noAnswer    bool // a request ended without an HTTP answer
+	noAnswer    bool // a request ended without a whole HTTP answer
 	serverError bool // 1Password answered 5xx
 	limited     bool // 1Password answered 429
 	blocked     bool // the SDK asked for something that is not 1Password over https
@@ -112,7 +113,27 @@ func (way *gate) RoundTrip(request *http.Request) (*http.Response, error) {
 			}
 		}
 	}
+	if response.Body != nil {
+		response.Body = &notedBody{ReadCloser: response.Body, way: way}
+	}
 	return response, nil
+}
+
+// notedBody notes a connection that breaks after the headers came, while the body is read: that is
+// as little an answer as none at all, and must not be taken for a refusal of the token.
+type notedBody struct {
+	io.ReadCloser
+	way *gate
+}
+
+func (body *notedBody) Read(buffer []byte) (int, error) {
+	count, err := body.ReadCloser.Read(buffer)
+	if err != nil && !errors.Is(err, io.EOF) {
+		body.way.mutex.Lock()
+		body.way.notes.noAnswer = true
+		body.way.mutex.Unlock()
+	}
+	return count, err
 }
 
 // retryAfterSeconds reads a Retry-After header: a number of seconds or an HTTP date.
