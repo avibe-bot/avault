@@ -25,6 +25,7 @@ def trace(word):
 
 second = False
 mismatched = False
+seen = {}
 
 def answer(req):
     global second, mismatched
@@ -55,6 +56,9 @@ def answer(req):
     if mode == 'extra:'+op:
         # Well-formed, sorted, but not a subset of the authenticated ids.
         vaults.insert(1, dict(id='b'*26, title='Unbound', content_version=1, active_items=1))
+    if op in ('open', 'version'):
+        for v in vaults:
+            seen[v['id']] = max(v['content_version'], seen.get(v['id'], 0))
     if op == 'open':
         second = req['token'] == 'ops_second_only'
         assert second or req['token'] == 'ops_synthetic_only'
@@ -74,11 +78,14 @@ def answer(req):
     if req['vault'] == 'z'*26:
         version = other_version
     if op == 'list':
+        seen[req['vault']] = max(version, seen.get(req['vault'], 0))
         title = next(v['title'] for v in vaults if v['id'] == req['vault'])
         return dict(content_version=version, proof=True, entries=[item], title=title, requests=2)
     if req['item'] != item['id']:
         return dict(ok=False,code='not_found')
-    proof = 'proven' not in req or mode == 'higher'
+    if mode == 'higher':
+        seen[req['vault']] = version
+    proof = 'proven' not in req or req['proven'] < seen.get(req['vault'], 0)
     if not proof:
         assert type(req['proven']) is int
         trace('proven')
@@ -86,6 +93,7 @@ def answer(req):
         if mode == 'mismatch' and not mismatched:
             version += 1
             mismatched = True
+    seen[req['vault']] = max(req.get('proven', version), seen.get(req['vault'], 0))
     if op == 'item':
         return dict(content_version=version,proof=proof,item=dict(item, version=9, fields=[dict(id='password',title='Login password',type='Concealed',value=noise)]))
     assert op == 'read' and 1 <= len(set(req['fields'])) == len(req['fields']) <= 128
