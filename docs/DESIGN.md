@@ -352,6 +352,47 @@ in a User Vault operation, and adding system metadata to an old P0, P1 or protec
 record cannot make `system unseal` open it. A User Vault reader also rejects an explicit
 `domain: "system"` before opening. See `crates/avault-core/tests/fixtures/system_secret_aad_vector.json`.
 
+### 10.1a External sources: a machine-rooted token, never a deliverable credential
+
+A 1Password service account token opens an entire vault. Avibe stores an opaque
+**source envelope** and metadata, not a mirror of its fields. The browser seals
+the token to the resident agent's `pubkey`. The agent checks the home-issued
+approval, opens the blind box, asks the pinned helper to open the vault and seals
+the token for that vault only. No verb returns the token, not even `system
+unseal`, `rebox`, or delivery. No generic `seal` box opens as a connection or
+vice versa. Provider `onepassword`, source `[0-9a-f]{32}` (128 random bits from
+the page), vault `[a-z0-9]{26}`. The envelope has exactly these fields:
+
+```json
+{"v":1,"domain":"external-source","provider":"onepassword","scheme":"machine-aesgcm-v1","source":"00112233445566778899aabbccddeeff","vault":"abcdefghijklmnopqrstuvwxyz","ciphertext":"…","nonce":"…","wrap_meta":"…"}
+```
+
+Both layers use §10.1's DEK, nonce and `wrap_meta` conventions, including a
+strict v1 metadata string. After checking every component, both authenticate
+the **same** UTF-8 JSON (sorted keys, no whitespace or trailing newline):
+
+```json
+{"domain":"avault:external-source:aad:v1","provider":"onepassword","scheme":"machine-aesgcm-v1","source":"00112233445566778899aabbccddeeff","vault":"abcdefghijklmnopqrstuvwxyz","version":1}
+```
+
+No AAD fallback. Adding, removing or changing outer tags cannot move either
+layer to another domain. See `tests/vectors/external_source.json`.
+
+`avault-op` is part of avault's custody boundary, not a daemon or an Avibe
+plugin. See `op-helper/PROTOCOL.md`. The resident agent starts the Go/SDK
+process without arguments in `/`, with two private close-on-exec pipes, null
+stderr and only `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase
+forms. The SDK's WebAssembly core runs in that process. No caller can choose
+the executable or digest. For each start avault hashes the opened sibling
+`avault-op-<first 12 hex>` against the complete build-time SHA-256. Linux
+executes that descriptor through `/proc/self/fd`; macOS copies those bytes into
+its own 0700 directory under the socket directory, rechecks the copy and
+removes differently named old copies. The helper alone needs the Mac JIT
+memory entitlement. Input closes on stop, forget or last-value expiry; the
+agent allows two seconds for exit before killing and reaping. Requests have a
+whole-exchange deadline (50 seconds for open, 30 otherwise), then kill. The
+helper disables core dumps before input, also disabling dumpability on Linux.
+
 ### 10.2 Browser account channel static identity
 
 The verified one-shot `browser-channel provision` operation generates a random X25519
@@ -613,6 +654,7 @@ that the browser pins/attests (§11.4).
 
 ## 17. Honest residuals (collected)
 
+- **External sources share the Standard trust root.** A same-UID caller with the exact envelope can cause a delivery; local forget is not server revocation. The executable check is a fence against substitution, not a lock against a same-user attacker. Go and WebAssembly cannot guarantee wiping: process exit is the wipe. While it lives the client contains the token and residual bytes may remain even after a reply. The helper never stays resident merely for metadata. Values already delivered to a command, allowed host or explicitly requested inject file cannot be recalled. As for Standard, the consumer can disclose them. Server proofs cover changes received by 1Password, not a save still in transit.
 - **Standard-create transient plaintext** in Python if not using the blind box — bounded, acceptable, or eliminated by blind-box create (§11.3).
 - **`avault` pubkey distribution integrity** — in-boundary for standard; needs pin/attest for protected (§11.4).
 - **Standard tier ≠ machine-compromise resistance** — it is at-rest + use-gating + no-LLM-exposure, not "safe if the box is owned" (§4.1).
@@ -737,6 +779,7 @@ master-derived and therefore not ephemeral. Current `purpose` and
 |---|---|---|---|
 | `seal --blind-box` | `seal` | `name` | empty |
 | keypair import | `keypair-import` | `name`, `curve`, `format` | empty |
+| agent `source.connect` | `external-source-connect` | `name` = source id, `sign_scheme` = `onepassword`, approval | empty |
 | agent delivery grant | `agent-deliver` | `grant_id`, `name`, approval, `ttl_secs` | `"agent-deliver"`, name, `ttl_secs_u64_be` |
 | agent signing grant | `agent-sign` | `grant_id`, `name`, `sign_scheme`, `digest`, approval, `ttl_secs` | `"agent-sign"`, scheme, raw 32-byte digest, `ttl_secs_u64_be` |
 | `rebox` | `standard-reveal` | `request_id` (in `grant_id` slot), `name`, `operation_hash` | `"standard-reveal"`, `request_id`, `name`, raw 32-byte `recipient_public_key` |
@@ -1472,6 +1515,85 @@ Response:
 }
 ```
 
+### External source transport (resident agent, macOS and Linux)
+
+`avault source helper` is a **keyless** release check, not a source operation.
+It prints `{"file":"avault-op-0123456789ab","sha256":"…"}` and exits 0,
+without opening any store, reading stdin or starting the helper. The full
+64 lowercase hex characters come from `AVAULT_OP_HELPER_SHA256` at compile
+time **only**. Without a valid pin both fields are null and source operations
+fail with `helper_unavailable`.
+
+On the authenticated agent socket, use the normal success/error frame plus a
+**top-level** `requests` on every source operation and delivery with a source
+input, including failures. This sums the helper-reported HTTP attempts across
+open, proof, retries and reads (0 for a cache hit). A killed or broken exchange
+without a usable answer counts as **one** of unknown size, not a measured
+count. Avibe owns rate budgeting. Source replies fit 1 MiB including wrapper;
+otherwise `too_large`. Example frames (replace placeholders with §10.1a's
+envelope, the normal blind box and actual metadata):
+
+```json
+{"type":"source.connect","source_id":"…","blind_box":{},"approval":{"nonce":"…","expires_at_unix":1800000300},"vault_id":"…"}
+{"ok":true,"requests":5,"result":{"source_id":"…","envelope":{},"vault":{"id":"…","title":"Example"},"may_write":null,"content_version":14,"entries":[]}}
+{"ok":false,"requests":2,"code":"choose_vault","error":"choose_vault","vaults":[{"id":"…","title":"One"},{"id":"…","title":"Two"}]}
+{"type":"source.list","envelope":{}}
+{"ok":true,"requests":5,"result":{"content_version":14,"entries":[{"id":"…","title":"Example","category":"Login","hosts":["example.org"],"updated":"2027-01-02T05:16:15Z"}]}}
+{"type":"source.item","envelope":{},"item_id":"…"}
+{"ok":true,"requests":4,"result":{"fields":[{"id":"password","title":"Password","section":"Credentials","type":"Concealed","empty":false}]}}
+{"type":"source.status","envelope":{},"probe":false}
+{"ok":true,"requests":0,"result":{"proof_age_secs":18,"content_version":14,"held_values":1,"last_code":null}}
+{"type":"source.forget","source_id":"…"}
+{"ok":true,"requests":0,"result":{"forgotten":true}}
+```
+
+- `vault_id` is optional. Several vaults and none named: **no envelope**;
+  retry with the same box and chosen id. Approval nonce is 16–128 bytes,
+  standard base64. Require `now < expires_at_unix <= now + 300` and consume
+  on success. `may_write` may be unknown (null); no write is attempted.
+- Lists read no fields, only active entries (at most 5,000). Only validated
+  hosts, never URLs. `item` projects just one entry's field metadata; section
+  is optional. Its whole item necessarily passes through the helper.
+- `probe:false` is local; unknown age/version/code are null. `true` requests
+  one version now. Forget cancels pending work and drops the source. Restore
+  requires the full authentic envelope, never just the source id.
+- Fixed error codes: `unreachable`, `token_refused` (connect), `revoked`
+  (including refusal of a stored token), `vault_gone`, `limit` (optional
+  `retry_after_secs`), `not_found`, `too_large`, `failed`, `choose_vault`,
+  `helper_unavailable`, `cannot_open` (including a different machine),
+  `wrong_kind` and the existing Keychain authorization code. No SDK text.
+
+On `deliver.run`/`deliver.inject` replace any `secrets` element, on
+`deliver.fetch` its `auth`, or on `totp` the equivalent top-level fields, with:
+
+```json
+{"name":"LOGIN.password","tier":"source","source_envelope":{},"item_id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","field_id":"password"}
+```
+
+Keep `env`, `key`, request spec or `min_ttl_secs` as appropriate. No local
+`envelope`, inline release or extra selector. Item ids have the vault id
+alphabet/length; field ids are opaque UTF-8, 1–128 bytes, no control characters.
+One exact source envelope per delivery. Avibe owns naming, grants and host
+policy as for Standard. Only `totp` accepts type `Totp`; the helper gives only
+the code and period. Bound the window from **before** the read, measure the
+remaining TTL again at return and ask once more on a crossing or insufficient
+TTL, waiting for the next window if needed. Never cache codes. One-shot
+source delivery fails `agent_required` (stderr, exit 70); no fallback.
+
+`grant_id` is required if any input is Protected. Resolve sources **before**
+taking a grant snapshot or local delivery keys. A separate per-source flight
+coalesces misses without holding state, grant or master locks over network I/O.
+Hold each value sealed under its own random key in a dedicated locked page.
+Use only under a proof younger than 300 seconds from the time **asked** on
+`BootInstant`, including sleep. Recheck at handover. Prove on demand when
+stale, one retry on transient failure, never in the background. The vault
+version proven **before** the read is authoritative; any change discards the
+whole set, never compare entry timestamps. Idle values expire independently
+after 900 seconds (checked at use and during listener maintenance). The agent
+idle option expires grants and the store master, not the agent process or this
+cache. Refusal, revocation, vault loss, forget and shutdown clear all held
+values of the source and end the helper.
+
 ### System credential transport
 
 With the normal `--store` options, `system seal --key KEY` reads 1 byte–1 MiB of raw stdin
@@ -1588,7 +1710,7 @@ or:
 ```
 
 An error frame may also carry a stable `code` that callers act on; the only
-one today is `keychain_authorization_required` (Keychain authorization below).
+non-source code is `keychain_authorization_required` (Keychain authorization below).
 
 `pubkey` publishes the agent's fresh in-memory receiver keypair:
 
@@ -1884,7 +2006,7 @@ code, never by message text:
 | One-shot CLI | exit status `77`; stderr still carries the cause chain and hint |
 | Resident agent | error frame `{"ok": false, "error": "...", "code": "keychain_authorization_required"}` |
 
-Only this condition exits `77` or sets `code`. Every other avault failure
+Outside the external source transport, only this condition exits `77` or sets `code`. Every other avault failure
 exits `70` and omits `code`, so callers ignore codes they do not know. The
 expected response is a one-time "Authorize avault" action that runs
 `avault key authorize`, then a retry. One-shot `deliver run` otherwise exits

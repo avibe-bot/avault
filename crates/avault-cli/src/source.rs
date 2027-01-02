@@ -1,0 +1,373 @@
+//! Agent-only external source custody. Metadata is projected from typed
+//! replies; only the four delivery operations can consume field material.
+mod cache;
+mod process;
+#[cfg(test)]
+mod tests;
+mod wire;
+use crate::{AgentShared, ApprovalContextInput, BlindBox, BlindBoxContext, TotpOutput};
+use avault_core::external_source::{valid_provider_id, valid_source, SourceEnvelope};
+pub(crate) use cache::{Batch, Cache};
+use cache::{Flight, Slot};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+use wire::{Client, Request};
+use zeroize::Zeroizing;
+
+type Result<T> = std::result::Result<T, Code>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Code {
+    Unreachable,
+    TokenRefused,
+    Revoked,
+    Limit,
+    NotFound,
+    VaultGone,
+    TooLarge,
+    Failed,
+    ChooseVault,
+    HelperUnavailable,
+    CannotOpen,
+    WrongKind,
+    KeychainAuthorizationRequired,
+}
+impl Code {
+    fn fatal(self) -> bool {
+        matches!(
+            self,
+            Self::TokenRefused | Self::Revoked | Self::VaultGone | Self::ChooseVault
+        )
+    }
+    fn store(err: anyhow::Error) -> Self {
+        if avault_store::is_keychain_authorization_required(&err) {
+            Self::KeychainAuthorizationRequired
+        } else {
+            Self::CannotOpen
+        }
+    }
+}
+impl std::fmt::Display for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+impl std::error::Error for Code {}
+
+#[derive(Default)]
+pub(crate) struct Usage {
+    requests: u64,
+    retry_after_secs: Option<u64>,
+    vaults: Option<Vec<wire::Vault>>,
+    pub active: bool,
+    pub source_verb: bool,
+}
+impl Usage {
+    // Recognize source frames even on validation failure. The system credential
+    // path has already been routed separately. Never copy secret-bearing fields.
+    pub fn classify(frame: &[u8]) -> Self {
+        #[derive(Deserialize, Default)]
+        struct Tag {
+            tier: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Kind {
+            r#type: String,
+            tier: Option<String>,
+            auth: Option<Tag>,
+            #[serde(default)]
+            secrets: Vec<Tag>,
+        }
+        let Ok(k) = serde_json::from_slice::<Kind>(frame) else {
+            return Self::default();
+        };
+        let source_verb = k.r#type.starts_with("source.");
+        let active = source_verb
+            || match k.r#type.as_str() {
+                "totp" => k.tier.as_deref() == Some("source"),
+                "deliver.fetch" => k.auth.unwrap_or_default().tier.as_deref() == Some("source"),
+                "deliver.run" | "deliver.inject" => k
+                    .secrets
+                    .iter()
+                    .any(|s| s.tier.as_deref() == Some("source")),
+                _ => false,
+            };
+        Self {
+            active,
+            source_verb,
+            ..Self::default()
+        }
+    }
+    pub fn finish(self, result: anyhow::Result<Value>) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        if !self.active {
+            return Ok(Zeroizing::new(serde_json::to_vec(&result?)?));
+        }
+        let mut response = match result {
+            Ok(v) => v,
+            Err(e) => {
+                let code = e.downcast_ref::<Code>().copied().unwrap_or_else(|| {
+                    if avault_store::is_keychain_authorization_required(&e) {
+                        Code::KeychainAuthorizationRequired
+                    } else {
+                        Code::Failed
+                    }
+                });
+                let mut v = json!({"ok":false,"error":code,"code":code});
+                if code == Code::Limit {
+                    if let Some(secs) = self.retry_after_secs {
+                        v["retry_after_secs"] = json!(secs);
+                    }
+                }
+                if code == Code::ChooseVault {
+                    v["vaults"] = json!(self.vaults);
+                }
+                v
+            }
+        };
+        response["requests"] = json!(self.requests);
+        let mut out = Zeroizing::new(serde_json::to_vec(&response)?);
+        if out.len() > 1 << 20 {
+            out = Zeroizing::new(serde_json::to_vec(
+                &json!({"ok":false,"error":"too_large","code":"too_large","requests":self.requests}),
+            )?);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum Verb {
+    #[serde(rename = "source.connect")]
+    Connect {
+        source_id: String,
+        blind_box: BlindBox,
+        approval: ApprovalContextInput,
+        vault_id: Option<String>,
+    },
+    #[serde(rename = "source.list")]
+    List { envelope: SourceEnvelope },
+    #[serde(rename = "source.item")]
+    Item {
+        envelope: SourceEnvelope,
+        item_id: String,
+    },
+    #[serde(rename = "source.status")]
+    Status {
+        envelope: SourceEnvelope,
+        probe: bool,
+    },
+    #[serde(rename = "source.forget")]
+    Forget { source_id: String },
+}
+
+pub(crate) fn dispatch(
+    frame: &[u8],
+    agent: &AgentShared,
+    usage: &mut Usage,
+) -> anyhow::Result<Value> {
+    usage.active = true;
+    let cache = &agent.sources;
+    cache.launcher.check()?;
+    let verb: Verb = serde_json::from_slice(frame).map_err(|_| Code::Failed)?;
+    let result = match verb {
+        Verb::Connect {
+            source_id,
+            blind_box,
+            approval,
+            vault_id,
+        } => connect(agent, usage, source_id, blind_box, approval, vault_id)?,
+        Verb::Forget { source_id } => {
+            if !valid_source(&source_id) {
+                return Err(Code::Failed.into());
+            }
+            cache.registry()?.forget(&source_id);
+            json!({"forgotten":true})
+        }
+        Verb::Status { envelope, probe } => {
+            let slot = cache.slot(&agent.master, &envelope)?;
+            if probe {
+                Flight::begin(cache, &agent.master, &slot)?.version(usage)?;
+            }
+            slot.status(cache)?
+        }
+        Verb::Item { envelope, item_id } => {
+            if !valid_provider_id(&item_id) {
+                return Err(Code::Failed.into());
+            }
+            let slot = cache.slot(&agent.master, &envelope)?;
+            let mut flight = Flight::begin(cache, &agent.master, &slot)?;
+            let (frame, _, _) = flight.request(usage, Request::Item { item: &item_id })?;
+            let reply: wire::ItemReply = wire::parse(&frame)?;
+            if reply.item.id != item_id || reply.item.fields.iter().any(|f| !valid_field(&f.id)) {
+                return Err(Code::Failed.into());
+            }
+            if reply.item.fields.len() > 256 {
+                return Err(Code::TooLarge.into());
+            }
+            json!({"fields":reply.item.fields})
+        }
+        Verb::List { envelope } => {
+            let slot = cache.slot(&agent.master, &envelope)?;
+            let mut flight = Flight::begin(cache, &agent.master, &slot)?;
+            let (frame, asked, _) = flight.request(usage, Request::List)?;
+            let mut list: wire::List = wire::parse(&frame)?;
+            slot.observe(list.content_version, asked)?;
+            list.validate()?;
+            json!({"content_version":list.content_version,"entries":list.entries})
+        }
+    };
+    crate::agent_ok(result)
+}
+
+fn connect(
+    agent: &AgentShared,
+    usage: &mut Usage,
+    id: String,
+    blind_box: BlindBox,
+    approval: ApprovalContextInput,
+    vault: Option<String>,
+) -> Result<Value> {
+    let cache = &agent.sources;
+    if !valid_source(&id) || vault.as_deref().is_some_and(|v| !valid_provider_id(v)) {
+        return Err(Code::Failed);
+    }
+    let approval = crate::parse_approval_context(&approval).map_err(|_| Code::Failed)?;
+    let now = crate::current_unix_secs().map_err(|_| Code::Failed)?;
+    let end = approval.expires_at_unix;
+    if end <= now || end - now > 300 {
+        return Err(Code::Failed);
+    }
+    let expires = crate::approval_expiry_instant(end).map_err(|_| Code::Failed)?;
+    let ctx = BlindBoxContext::external_source_connect(&id, &approval.nonce, end)
+        .map_err(|_| Code::Failed)?;
+    let token = agent
+        .keypair
+        .open(&blind_box, &ctx)
+        .map_err(|_| Code::Failed)?;
+    let epoch = {
+        let r = cache.registry()?;
+        if r.spent.contains_key(&approval.nonce)
+            || r.connecting.contains_key(&id)
+            || r.slots.contains_key(&id)
+        {
+            return Err(Code::Failed);
+        }
+        r.epoch
+    };
+    let mut client = Client::new(cache.launcher.launch()?);
+    {
+        let mut r = cache.registry()?;
+        if r.epoch != epoch || r.connecting.contains_key(&id) || r.slots.contains_key(&id) {
+            return Err(Code::Failed);
+        }
+        r.connecting.insert(id.clone(), client.process.stop.clone());
+    }
+    let result: Result<_> = (|| {
+        let opened = client.open(usage, &token, vault.as_deref())?;
+        let envelope = SourceEnvelope::seal(
+            agent.master.get_for(true).map_err(Code::store)?.as_bytes(),
+            &id,
+            &opened.vault.id,
+            &token,
+        )
+        .map_err(|_| Code::Failed)?;
+        drop(token);
+        let asked = (cache.clock)();
+        let mut list: wire::List = wire::parse(&client.send(usage, Request::List)?)?;
+        list.validate()?;
+        let result = json!({"source_id":id,"vault":{"id":opened.vault.id,"title":opened.vault.title},"may_write":opened.may_write,"envelope":envelope,"content_version":list.content_version,"entries":list.entries});
+        let slot = Arc::new(Slot::new(envelope));
+        slot.observe(list.content_version, asked)?;
+        Ok((slot, result))
+    })();
+    let mut r = cache.registry()?;
+    if r.epoch != epoch {
+        return Err(Code::Failed);
+    }
+    r.connecting.remove(&id);
+    let (slot, result) = result?;
+    if (cache.clock)() >= expires
+        || crate::validate_approval_not_expired(end).is_err()
+        || r.spent.contains_key(&approval.nonce)
+    {
+        return Err(Code::Failed);
+    }
+    r.spent.insert(approval.nonce, expires);
+    r.slots.insert(id, slot);
+    Ok(result)
+}
+
+pub(crate) fn valid_field(field: &str) -> bool {
+    (1..=128).contains(&field.len()) && !field.chars().any(char::is_control)
+}
+
+pub(crate) fn totp(
+    agent: &AgentShared,
+    usage: &mut Usage,
+    env: &SourceEnvelope,
+    item: &str,
+    field: &str,
+    min: Option<u64>,
+) -> Result<TotpOutput> {
+    if !valid_provider_id(item) || !valid_field(field) {
+        return Err(Code::Failed);
+    }
+    let cache = &agent.sources;
+    let slot = cache.slot(&agent.master, env)?;
+    for attempt in 0..2 {
+        let mut flight = Flight::begin(cache, &agent.master, &slot)?;
+        flight.refresh(usage)?;
+        let (frame, asked, before) = flight.request(
+            usage,
+            Request::Read {
+                item,
+                fields: &[field],
+            },
+        )?;
+        let reply: wire::Read = wire::parse(&frame)?;
+        slot.observe(reply.content_version, asked)?;
+        let [value] = reply.values.as_slice() else {
+            return Err(Code::Failed);
+        };
+        value.check(field, true)?;
+        let code = value.code.ok_or(Code::Failed)?;
+        if value.value.is_some()
+            || !matches!(code.len(), 6 | 8)
+            || !code.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(Code::Failed);
+        }
+        let period = value
+            .period
+            .filter(|p| (1..=300).contains(p))
+            .ok_or(Code::Failed)?;
+        let min = crate::validate_totp_min_ttl(min, Some(period)).map_err(|_| Code::Failed)?;
+        let end = before + period - before % period;
+        let now = crate::current_unix_duration().map_err(|_| Code::Failed)?;
+        if now.as_secs() < before {
+            return Err(Code::Failed);
+        }
+        if now.as_secs() < end && end - now.as_secs() >= min {
+            slot.check_fresh(cache, reply.content_version)?;
+            return Ok(TotpOutput {
+                code: code.into(),
+                period,
+                remaining_seconds: end - now.as_secs(),
+                expires_at_unix: end,
+            });
+        }
+        if attempt != 0 {
+            return Err(Code::Failed);
+        }
+        drop(frame);
+        drop(flight);
+        if now.as_secs() < end {
+            std::thread::sleep(
+                Duration::from_secs(end).saturating_sub(now) + Duration::from_millis(25),
+            );
+        }
+    }
+    Err(Code::Failed)
+}
