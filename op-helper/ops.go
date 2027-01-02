@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"sort"
 	"time"
 
 	onepassword "github.com/1password/onepassword-sdk-go"
@@ -44,10 +45,8 @@ type itemInfo struct {
 }
 
 type backend interface {
+	// Vaults lists every vault the token opens, each with its content version, in one call.
 	Vaults(ctx context.Context) ([]vaultInfo, error)
-	Overview(ctx context.Context, vaultID string) (vaultInfo, error)
-	// MayWrite: whether 1Password says this token may change the vault; nil if it does not tell.
-	MayWrite(ctx context.Context, vaultID string) *bool
 	Entries(ctx context.Context, vaultID string) ([]entryInfo, error)
 	Item(ctx context.Context, vaultID string, itemID string) (itemInfo, error)
 }
@@ -64,9 +63,9 @@ const (
 	codeTokenRefused = "token_refused"
 	codeRevoked      = "revoked"
 	codeVaultGone    = "vault_gone"
-	codeChooseVault  = "choose_vault"
 	codeNotFound     = "not_found"
 	codeTooLarge     = "too_large"
+	codeTooMany      = "too_many_vaults"
 	codeFailed       = "failed"
 )
 
@@ -84,17 +83,18 @@ type reply interface {
 	stamp(id uint64, requests int)
 }
 
-type vaultName struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-}
-
 type failure struct {
 	head
-	Code           string      `json:"code"`
-	Statuses       []int       `json:"statuses,omitempty"`
-	RetryAfterSecs *int        `json:"retry_after_secs,omitempty"`
-	Vaults         []vaultName `json:"vaults,omitempty"`
+	Code           string `json:"code"`
+	Statuses       []int  `json:"statuses,omitempty"`
+	RetryAfterSecs *int   `json:"retry_after_secs,omitempty"`
+	// last: the helper has nothing left to read and ends once this answer is written.
+	last bool
+}
+
+// ends says whether the helper ends once this answer is written.
+func (f *failure) ends() bool {
+	return f.last || f.Code == codeTokenRefused || f.Code == codeRevoked
 }
 
 type vaultAnswer struct {
@@ -106,16 +106,14 @@ type vaultAnswer struct {
 
 type openAnswer struct {
 	head
-	Protocol int         `json:"protocol"`
-	MayWrite *bool       `json:"may_write"`
-	Vault    vaultAnswer `json:"vault"`
+	Protocol int           `json:"protocol"`
+	MayWrite *bool         `json:"may_write"` // null in protocol 1: the SDK does not tell
+	Vaults   []vaultAnswer `json:"vaults"`
 }
 
 type versionAnswer struct {
 	head
-	ContentVersion uint32 `json:"content_version"`
-	ActiveItems    uint32 `json:"active_items"`
-	Title          string `json:"title"`
+	Vaults []vaultAnswer `json:"vaults"`
 }
 
 type entryAnswer struct {
@@ -153,7 +151,8 @@ type itemBody struct {
 
 type itemAnswer struct {
 	head
-	Item itemBody `json:"item"`
+	ContentVersion uint32   `json:"content_version"`
+	Item           itemBody `json:"item"`
 }
 
 type valueAnswer struct {
@@ -175,22 +174,26 @@ type readAnswer struct {
 	Values         []valueAnswer `json:"values"`
 }
 
-// helper is the state between requests: one client, bound to one vault after open.
+// activeList is the ids of one vault's ACTIVE entries, and the content version read before they
+// were listed.
+type activeList struct {
+	version uint32
+	ids     map[string]bool
+}
+
+// helper is the state between requests: one client, bound at open to a set of vaults.
 type helper struct {
 	way     *gate
 	connect connector
 	client  backend
 	token   string // kept for the one question of diagnose: does this token still start a client?
-	vault   string
-}
-
-// ends says whether the helper ends once this answer is written.
-func ends(code string) bool {
-	switch code {
-	case codeChooseVault, codeTokenRefused, codeRevoked, codeVaultGone:
-		return true
-	}
-	return false
+	// bound: the vaults this helper may read, fixed at open. No later request reaches another,
+	// whatever else the token opens by then.
+	bound map[string]bool
+	// active, by vault. 1Password hands out an entry by its id; whether it still does so once the
+	// entry is archived is its habit, not a promise. So nothing is read by an id that the list of
+	// the vault's present version lacks.
+	active map[string]activeList
 }
 
 func (h *helper) fail(code string) *failure {
@@ -200,6 +203,13 @@ func (h *helper) fail(code string) *failure {
 		wait := notes.retryAfter
 		answer.RetryAfterSecs = &wait
 	}
+	return answer
+}
+
+// failLast is a failure after which the helper has nothing left to do.
+func (h *helper) failLast(code string) *failure {
+	answer := h.fail(code)
+	answer.last = true
 	return answer
 }
 
@@ -224,51 +234,86 @@ func (h *helper) known(ctx context.Context, err error) string {
 	return ""
 }
 
+// present reads, in ONE call, every vault the token opens now and keeps those this helper is bound
+// to. It is the proof: each of them comes with its content version, all of one moment.
+func (h *helper) present(ctx context.Context, client backend) (map[string]vaultInfo, error) {
+	vaults, err := call(h, func() ([]vaultInfo, error) { return client.Vaults(ctx) })
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[string]vaultInfo, len(h.bound))
+	for _, vault := range vaults {
+		if h.bound[vault.ID] {
+			present[vault.ID] = vault
+		}
+	}
+	for id := range h.active {
+		if _, still := present[id]; !still {
+			delete(h.active, id)
+		}
+	}
+	return present, nil
+}
+
+// gone answers for a vault the token does not open now. It is about that one vault: the helper
+// goes on for the others, and ends only when none of its vaults is left.
+func (h *helper) gone(present map[string]vaultInfo) *failure {
+	answer := h.fail(codeVaultGone)
+	answer.last = len(present) == 0
+	return answer
+}
+
 // diagnose is rule 4: a started client failed for a reason the gate cannot name. 1Password reports a
 // revoked token to a running client as a plain error, so ask again from the start.
-func (h *helper) diagnose(ctx context.Context, itemID string) string {
+func (h *helper) diagnose(ctx context.Context, vaultID string, itemID string) *failure {
 	fresh, err := call(h, func() (backend, error) { return h.connect(ctx, h.token) })
 	if err != nil {
 		if code := h.known(ctx, err); code != "" {
-			return code
+			return h.fail(code)
 		}
-		return codeRevoked
+		return h.fail(codeRevoked)
 	}
-	vaults, err := call(h, func() ([]vaultInfo, error) { return fresh.Vaults(ctx) })
+	present, err := h.present(ctx, fresh)
 	if err != nil {
 		if code := h.known(ctx, err); code != "" {
-			return code
+			return h.fail(code)
 		}
-		return codeFailed
+		return h.fail(codeFailed)
 	}
-	if !hasVault(vaults, h.vault) {
-		return codeVaultGone
+	if len(present) == 0 {
+		return h.gone(present)
 	}
-	h.client = fresh
+	h.client, h.active = fresh, map[string]activeList{}
+	if vaultID == "" {
+		return h.fail(codeFailed)
+	}
+	if _, has := present[vaultID]; !has {
+		return h.gone(present)
+	}
 	if itemID != "" {
-		entries, err := call(h, func() ([]entryInfo, error) { return fresh.Entries(ctx, h.vault) })
+		entries, err := call(h, func() ([]entryInfo, error) { return fresh.Entries(ctx, vaultID) })
 		if err != nil {
 			if code := h.known(ctx, err); code != "" {
-				return code
+				return h.fail(code)
 			}
-			return codeFailed
+			return h.fail(codeFailed)
 		}
 		if !hasEntry(entries, itemID) {
-			return codeNotFound
+			return h.fail(codeNotFound)
 		}
 	}
-	return codeFailed
+	return h.fail(codeFailed)
 }
 
 // later names the failure of a request after open.
-func (h *helper) later(ctx context.Context, err error, itemID string) *failure {
+func (h *helper) later(ctx context.Context, err error, vaultID string, itemID string) *failure {
 	if code := h.known(ctx, err); code != "" {
 		return h.fail(code)
 	}
 	if itemID != "" {
 		// The cheap question first: the same client lists the vault. If it can, the token and the vault
 		// are well, and only the item is in question.
-		entries, listErr := call(h, func() ([]entryInfo, error) { return h.client.Entries(ctx, h.vault) })
+		entries, listErr := call(h, func() ([]entryInfo, error) { return h.client.Entries(ctx, vaultID) })
 		if listErr == nil {
 			if !hasEntry(entries, itemID) {
 				return h.fail(codeNotFound)
@@ -279,16 +324,7 @@ func (h *helper) later(ctx context.Context, err error, itemID string) *failure {
 			return h.fail(code)
 		}
 	}
-	return h.fail(h.diagnose(ctx, itemID))
-}
-
-func hasVault(vaults []vaultInfo, id string) bool {
-	for _, vault := range vaults {
-		if vault.ID == id {
-			return true
-		}
-	}
-	return false
+	return h.diagnose(ctx, vaultID, itemID)
 }
 
 func hasEntry(entries []entryInfo, id string) bool {
@@ -313,7 +349,40 @@ func tokenForm(token string) bool {
 	return true
 }
 
-func (h *helper) open(ctx context.Context, token string, vaultID string) reply {
+// vaultListForm says whether a list of vault ids has the one form a set may have: 1 to maxVaults
+// ids, strictly ascending. A wrong order or a double is refused, never put right.
+func vaultListForm(vaults []string) bool {
+	if len(vaults) == 0 || len(vaults) > maxVaults {
+		return false
+	}
+	for index, id := range vaults {
+		if !isID(id) || (index > 0 && vaults[index-1] >= id) {
+			return false
+		}
+	}
+	return true
+}
+
+func vaultAnswerOf(vault vaultInfo) vaultAnswer {
+	return vaultAnswer{
+		ID: vault.ID, Title: cut(vault.Title, maxVaultTitleBytes),
+		ContentVersion: vault.ContentVersion, ActiveItems: vault.ActiveItems,
+	}
+}
+
+// vaultAnswers gives the present vaults in the order of their ids.
+func vaultAnswers(present map[string]vaultInfo) []vaultAnswer {
+	answers := make([]vaultAnswer, 0, len(present))
+	for _, vault := range present {
+		answers = append(answers, vaultAnswerOf(vault))
+	}
+	sort.Slice(answers, func(a, b int) bool { return answers[a].ID < answers[b].ID })
+	return answers
+}
+
+// open starts the client and binds the helper: to the vaults named, which come out of avault's
+// sealed envelope, or, when none is named, to every vault the token opens at this moment.
+func (h *helper) open(ctx context.Context, token string, vaults []string) reply {
 	if !tokenForm(token) {
 		return h.fail(codeTokenRefused)
 	}
@@ -324,78 +393,106 @@ func (h *helper) open(ctx context.Context, token string, vaultID string) reply {
 		}
 		return h.fail(codeTokenRefused)
 	}
-	vaults, err := call(h, func() ([]vaultInfo, error) { return client.Vaults(ctx) })
+	opened, err := call(h, func() ([]vaultInfo, error) { return client.Vaults(ctx) })
 	if err != nil {
 		if code := h.known(ctx, err); code != "" {
 			return h.fail(code)
 		}
 		return h.fail(codeFailed)
 	}
-	var chosen *vaultInfo
-	switch {
-	case vaultID != "":
-		for index := range vaults {
-			if vaults[index].ID == vaultID {
-				chosen = &vaults[index]
-			}
+	bound := map[string]bool{}
+	if vaults != nil {
+		for _, id := range vaults {
+			bound[id] = true
 		}
-	case len(vaults) == 1:
-		chosen = &vaults[0]
-	case len(vaults) > 1:
-		answer := h.fail(codeChooseVault)
-		for _, vault := range vaults {
+	} else {
+		for _, vault := range opened {
 			if isID(vault.ID) {
-				answer.Vaults = append(answer.Vaults, vaultName{ID: vault.ID, Title: cutTitle(vault.Title)})
+				bound[vault.ID] = true
 			}
 		}
-		return answer
+		if len(bound) > maxVaults {
+			return h.failLast(codeTooMany)
+		}
 	}
-	if chosen == nil || !isID(chosen.ID) {
-		return h.fail(codeVaultGone)
+	present := map[string]vaultInfo{}
+	for _, vault := range opened {
+		if bound[vault.ID] {
+			present[vault.ID] = vault
+		}
 	}
-	h.client, h.token, h.vault = client, token, chosen.ID
-	h.way.mark()
-	mayWrite := client.MayWrite(ctx, chosen.ID)
-	return &openAnswer{
-		head:     head{OK: true},
-		Protocol: protocolVersion,
-		MayWrite: mayWrite,
-		Vault: vaultAnswer{
-			ID: chosen.ID, Title: cutTitle(chosen.Title),
-			ContentVersion: chosen.ContentVersion, ActiveItems: chosen.ActiveItems,
-		},
+	if len(present) == 0 {
+		return h.failLast(codeVaultGone)
 	}
+	h.client, h.token, h.bound, h.active = client, token, bound, map[string]activeList{}
+	return &openAnswer{head: head{OK: true}, Protocol: protocolVersion, Vaults: vaultAnswers(present)}
 }
 
 func (h *helper) version(ctx context.Context) reply {
-	vault, err := call(h, func() (vaultInfo, error) { return h.client.Overview(ctx, h.vault) })
+	present, err := h.present(ctx, h.client)
 	if err != nil {
-		return h.later(ctx, err, "")
+		return h.later(ctx, err, "", "")
 	}
-	return &versionAnswer{
-		head:           head{OK: true},
-		ContentVersion: vault.ContentVersion, ActiveItems: vault.ActiveItems, Title: cutTitle(vault.Title),
+	if len(present) == 0 {
+		return h.gone(present)
 	}
+	return &versionAnswer{head: head{OK: true}, Vaults: vaultAnswers(present)}
 }
 
 func stamp(when time.Time) string { return when.UTC().Format(time.RFC3339) }
 
-func (h *helper) list(ctx context.Context) reply {
-	// The version first: a list belongs to a version proven BEFORE it was read.
-	vault, err := call(h, func() (vaultInfo, error) { return h.client.Overview(ctx, h.vault) })
-	if err != nil {
-		return h.later(ctx, err, "")
+// remember keeps the ids of a vault's list, which was read after the version was.
+func (h *helper) remember(vaultID string, version uint32, entries []entryInfo) {
+	ids := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		ids[entry.ID] = true
 	}
-	entries, err := call(h, func() ([]entryInfo, error) { return h.client.Entries(ctx, h.vault) })
-	if err != nil {
-		return h.later(ctx, err, "")
+	h.active[vaultID] = activeList{version: version, ids: ids}
+}
+
+// listed says whether an entry is among the active ones of the vault's version just read. It lists
+// the vault only when that version is not the one the remembered list belongs to.
+func (h *helper) listed(ctx context.Context, vault vaultInfo, itemID string) (bool, *failure) {
+	if known, has := h.active[vault.ID]; !has || known.version != vault.ContentVersion {
+		entries, err := call(h, func() ([]entryInfo, error) { return h.client.Entries(ctx, vault.ID) })
+		if err != nil {
+			return false, h.later(ctx, err, vault.ID, "")
+		}
+		h.remember(vault.ID, vault.ContentVersion, entries)
 	}
+	return h.active[vault.ID].ids[itemID], nil
+}
+
+// vaultNow reads the versions first, for every request that reads from a vault: what is read belongs
+// to a version proven BEFORE it was read.
+func (h *helper) vaultNow(ctx context.Context, vaultID string) (vaultInfo, *failure) {
+	present, err := h.present(ctx, h.client)
+	if err != nil {
+		return vaultInfo{}, h.later(ctx, err, "", "")
+	}
+	vault, has := present[vaultID]
+	if !has {
+		return vaultInfo{}, h.gone(present)
+	}
+	return vault, nil
+}
+
+func (h *helper) list(ctx context.Context, vaultID string) reply {
+	vault, failed := h.vaultNow(ctx, vaultID)
+	if failed != nil {
+		return failed
+	}
+	entries, err := call(h, func() ([]entryInfo, error) { return h.client.Entries(ctx, vaultID) })
+	if err != nil {
+		return h.later(ctx, err, vaultID, "")
+	}
+	h.remember(vaultID, vault.ContentVersion, entries)
 	if len(entries) > maxEntries {
 		return h.fail(codeTooLarge)
 	}
 	answer := &listAnswer{
 		head:           head{OK: true},
-		ContentVersion: vault.ContentVersion, Title: cutTitle(vault.Title),
+		ContentVersion: vault.ContentVersion, Title: cut(vault.Title, maxVaultTitleBytes),
 		Entries: make([]entryAnswer, 0, len(entries)),
 	}
 	for _, entry := range entries {
@@ -410,21 +507,40 @@ func (h *helper) list(ctx context.Context) reply {
 	return answer
 }
 
-func (h *helper) item(ctx context.Context, itemID string) reply {
-	item, err := call(h, func() (itemInfo, error) { return h.client.Item(ctx, h.vault, itemID) })
+// activeItem reads one item, and only if it is among the vault's active entries.
+func (h *helper) activeItem(ctx context.Context, vaultID string, itemID string) (vaultInfo, itemInfo, *failure) {
+	vault, failed := h.vaultNow(ctx, vaultID)
+	if failed != nil {
+		return vaultInfo{}, itemInfo{}, failed
+	}
+	if listed, failed := h.listed(ctx, vault, itemID); failed != nil {
+		return vaultInfo{}, itemInfo{}, failed
+	} else if !listed {
+		return vaultInfo{}, itemInfo{}, h.fail(codeNotFound)
+	}
+	item, err := call(h, func() (itemInfo, error) { return h.client.Item(ctx, vaultID, itemID) })
 	if err != nil {
-		return h.later(ctx, err, itemID)
+		return vaultInfo{}, itemInfo{}, h.later(ctx, err, vaultID, itemID)
+	}
+	return vault, item, nil
+}
+
+func (h *helper) item(ctx context.Context, vaultID string, itemID string) reply {
+	vault, item, failed := h.activeItem(ctx, vaultID, itemID)
+	if failed != nil {
+		return failed
 	}
 	if len(item.Fields) > maxFields {
 		return h.fail(codeTooLarge)
 	}
+	doubled := doubledFields(item)
 	body := itemBody{
 		ID: itemID, Title: cutTitle(item.Title), Category: item.Category, Version: item.Version,
 		Hosts: hostsOf(item.Websites), Updated: stamp(item.Updated),
 		Fields: make([]fieldAnswer, 0, len(item.Fields)),
 	}
 	for _, field := range item.Fields {
-		if !isFieldID(field.ID) {
+		if !isFieldID(field.ID) || doubled[field.ID] {
 			continue
 		}
 		body.Fields = append(body.Fields, fieldAnswer{
@@ -432,28 +548,41 @@ func (h *helper) item(ctx context.Context, itemID string) reply {
 			Type: field.Type, Empty: field.Value == "",
 		})
 	}
-	return &itemAnswer{head: head{OK: true}, Item: body}
+	return &itemAnswer{head: head{OK: true}, ContentVersion: vault.ContentVersion, Item: body}
 }
 
-func (h *helper) read(ctx context.Context, itemID string, fields []string) reply {
-	// The version first: a value belongs to a version proven BEFORE it was read.
-	vault, err := call(h, func() (vaultInfo, error) { return h.client.Overview(ctx, h.vault) })
-	if err != nil {
-		return h.later(ctx, err, "")
-	}
-	item, err := call(h, func() (itemInfo, error) { return h.client.Item(ctx, h.vault, itemID) })
-	if err != nil {
-		return h.later(ctx, err, itemID)
+func (h *helper) read(ctx context.Context, vaultID string, itemID string, fields []string) reply {
+	vault, item, failed := h.activeItem(ctx, vaultID, itemID)
+	if failed != nil {
+		return failed
 	}
 	answer := &readAnswer{
 		head:           head{OK: true},
 		ContentVersion: vault.ContentVersion, ItemVersion: item.Version,
 		Values: make([]valueAnswer, 0, len(fields)),
 	}
+	doubled := doubledFields(item)
 	for _, id := range fields {
+		if doubled[id] {
+			// Two fields of one id: which is meant cannot be told, and the wrong one must not go out.
+			answer.Values = append(answer.Values, valueAnswer{Field: id, Failed: true})
+			continue
+		}
 		answer.Values = append(answer.Values, valueOf(item, id))
 	}
 	return answer
+}
+
+// doubledFields names the field ids an item carries more than once.
+func doubledFields(item itemInfo) map[string]bool {
+	seen, doubled := map[string]bool{}, map[string]bool{}
+	for _, field := range item.Fields {
+		if seen[field.ID] {
+			doubled[field.ID] = true
+		}
+		seen[field.ID] = true
+	}
+	return doubled
 }
 
 func valueOf(item itemInfo, id string) valueAnswer {

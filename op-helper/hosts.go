@@ -61,15 +61,18 @@ func hostsOf(websites []string) []string {
 }
 
 // cutTitle cuts a title at maxTitleBytes without splitting a character.
-func cutTitle(title string) string {
-	if len(title) <= maxTitleBytes {
-		return title
+func cutTitle(title string) string { return cut(title, maxTitleBytes) }
+
+// cut cuts a text at limit bytes without splitting a character.
+func cut(text string, limit int) string {
+	if len(text) <= limit {
+		return text
 	}
-	end := maxTitleBytes
-	for end > 0 && !utf8.RuneStart(title[end]) {
+	end := limit
+	for end > 0 && !utf8.RuneStart(text[end]) {
 		end--
 	}
-	return title[:end]
+	return text[:end]
 }
 
 // totpPeriod reads the period out of a one-time password field's setup address. The seed in that

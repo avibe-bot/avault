@@ -16,14 +16,16 @@ import (
 const (
 	protocolVersion = 1
 
-	maxRequestBytes = 64 * 1024
-	maxAnswerBytes  = 1000 * 1000
-	maxEntries      = 5000
-	maxTitleBytes   = 1024
-	maxHosts        = 16
-	maxFields       = 256
-	maxReadFields   = 128
-	maxValueBytes   = 256 * 1024
+	maxRequestBytes    = 64 * 1024
+	maxAnswerBytes     = 1000 * 1000
+	maxEntries         = 5000
+	maxVaults          = 64
+	maxTitleBytes      = 1024
+	maxVaultTitleBytes = 256
+	maxHosts           = 16
+	maxFields          = 256
+	maxReadFields      = 128
+	maxValueBytes      = 256 * 1024
 
 	httpDeadline = 20 * time.Second
 
@@ -81,6 +83,7 @@ type request struct {
 	Op     string   `json:"op"`
 	ID     *uint64  `json:"id"`
 	Token  string   `json:"token"`
+	Vaults []string `json:"vaults"`
 	Vault  string   `json:"vault"`
 	Item   string   `json:"item"`
 	Fields []string `json:"fields"`
@@ -98,16 +101,22 @@ func parse(frame []byte, opened bool) (request, bool) {
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
 		return req, false
 	}
-	plain := req.Token == "" && req.Vault == ""
+	if req.Op == "open" {
+		return req, !opened && req.Token != "" && (req.Vaults == nil || vaultListForm(req.Vaults)) &&
+			req.Vault == "" && req.Item == "" && req.Fields == nil
+	}
+	if !opened || req.Token != "" || req.Vaults != nil {
+		return req, false
+	}
 	switch req.Op {
-	case "open":
-		return req, !opened && req.Token != "" && (req.Vault == "" || isID(req.Vault)) && req.Item == "" && req.Fields == nil
-	case "version", "list":
-		return req, opened && plain && req.Item == "" && req.Fields == nil
+	case "version":
+		return req, req.Vault == "" && req.Item == "" && req.Fields == nil
+	case "list":
+		return req, isID(req.Vault) && req.Item == "" && req.Fields == nil
 	case "item":
-		return req, opened && plain && isID(req.Item) && req.Fields == nil
+		return req, isID(req.Vault) && isID(req.Item) && req.Fields == nil
 	case "read":
-		if !opened || !plain || !isID(req.Item) || len(req.Fields) == 0 || len(req.Fields) > maxReadFields {
+		if !isID(req.Vault) || !isID(req.Item) || len(req.Fields) == 0 || len(req.Fields) > maxReadFields {
 			return req, false
 		}
 		seen := map[string]bool{}
@@ -176,6 +185,11 @@ func (s *server) serve() int {
 		}
 		req, ok := parse(next.frame, s.helper.client != nil)
 		wipe(next.frame)
+		// A vault this helper is not bound to: avault refuses that before it asks, so whoever asks
+		// for it here is not avault.
+		if ok && req.Vault != "" && !s.helper.bound[req.Vault] {
+			ok = false
+		}
 		if !ok {
 			var id uint64
 			if req.ID != nil {
@@ -251,7 +265,7 @@ func (s *server) answer(req request, frames <-chan incoming) (int, bool) {
 	case notWritten:
 		return exitBroken, false
 	}
-	if failed, isFailure := result.(*failure); isFailure && ends(failed.Code) {
+	if failed, isFailure := result.(*failure); isFailure && failed.ends() {
 		return exitEnded, false
 	}
 	return exitEnded, !late
@@ -260,15 +274,15 @@ func (s *server) answer(req request, frames <-chan incoming) (int, bool) {
 func (s *server) do(ctx context.Context, req request) reply {
 	switch req.Op {
 	case "open":
-		return s.helper.open(ctx, req.Token, req.Vault)
+		return s.helper.open(ctx, req.Token, req.Vaults)
 	case "version":
 		return s.helper.version(ctx)
 	case "list":
-		return s.helper.list(ctx)
+		return s.helper.list(ctx, req.Vault)
 	case "item":
-		return s.helper.item(ctx, req.Item)
+		return s.helper.item(ctx, req.Vault, req.Item)
 	default:
-		return s.helper.read(ctx, req.Item, req.Fields)
+		return s.helper.read(ctx, req.Vault, req.Item, req.Fields)
 	}
 }
 

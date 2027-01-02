@@ -10,9 +10,10 @@
 //
 // Commands, one a line:
 //
-//	open [VAULT-ID]
-//	version | list | item ITEM-ID | read ITEM-ID FIELD[,FIELD...]
-//	every SECONDS TIMES version|list
+//	open [VAULT-ID[,VAULT-ID...]]        without ids: every vault the token opens
+//	version
+//	list VAULT-ID | item VAULT-ID ITEM-ID | read VAULT-ID ITEM-ID FIELD[,FIELD...]
+//	every SECONDS TIMES version
 //	sleep SECONDS
 package main
 
@@ -172,25 +173,28 @@ func (w *walk) command(words []string, token string) bool {
 	case words[0] == "open" && len(words) <= 2:
 		request := map[string]any{"token": token}
 		if len(words) == 2 {
-			request["vault"] = words[1]
+			request["vaults"] = strings.Split(words[1], ",")
 		}
 		_, alive := w.ask("open", request)
 		return alive
-	case (words[0] == "version" || words[0] == "list") && len(words) == 1:
-		_, alive := w.ask(words[0], map[string]any{})
+	case words[0] == "version" && len(words) == 1:
+		_, alive := w.ask("version", map[string]any{})
 		return alive
-	case words[0] == "item" && len(words) == 2:
-		_, alive := w.ask("item", map[string]any{"item": words[1]})
+	case words[0] == "list" && len(words) == 2:
+		_, alive := w.ask("list", map[string]any{"vault": words[1]})
 		return alive
-	case words[0] == "read" && len(words) == 3:
-		_, alive := w.ask("read", map[string]any{"item": words[1], "fields": strings.Split(words[2], ",")})
+	case words[0] == "item" && len(words) == 3:
+		_, alive := w.ask("item", map[string]any{"vault": words[1], "item": words[2]})
+		return alive
+	case words[0] == "read" && len(words) == 4:
+		_, alive := w.ask("read", map[string]any{"vault": words[1], "item": words[2], "fields": strings.Split(words[3], ",")})
 		return alive
 	case words[0] == "sleep" && len(words) == 2:
 		if seconds, err := strconv.Atoi(words[1]); err == nil && seconds >= 0 && seconds <= 3600 {
 			time.Sleep(time.Duration(seconds) * time.Second)
 			return true
 		}
-	case words[0] == "every" && len(words) == 4 && (words[3] == "version" || words[3] == "list"):
+	case words[0] == "every" && len(words) == 4 && words[3] == "version":
 		seconds, errSeconds := strconv.Atoi(words[1])
 		times, errTimes := strconv.Atoi(words[2])
 		if errSeconds == nil && errTimes == nil && seconds >= 1 && times >= 1 && times <= 1000 {
