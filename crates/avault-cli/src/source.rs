@@ -1,5 +1,5 @@
-//! Agent-only external source custody. Metadata is projected from typed
-//! replies; only the four delivery operations can consume field material.
+//! External source custody. Metadata is projected from typed replies;
+//! only run, fetch and totp can consume field material.
 #[cfg(unix)]
 mod cache;
 #[cfg(unix)]
@@ -67,6 +67,7 @@ pub(crate) enum Code {
     HelperUnavailable,
     CannotOpen,
     WrongKind,
+    NotToFile,
     #[cfg(unix)]
     KeychainAuthorizationRequired,
 }
