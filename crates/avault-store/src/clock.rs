@@ -14,6 +14,9 @@ const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
 
+/// The origin lies this long before boot, so a moment before boot has a value too, as with `Instant`.
+const BEFORE_BOOT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// A moment on a monotonic clock that counts sleep. It means nothing outside this boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BootInstant(Duration);
@@ -32,7 +35,7 @@ impl BootInstant {
         // Safety: `now` is a valid, writable `timespec` for the whole call.
         let status = unsafe { libc::clock_gettime(CLOCK, &mut now) };
         assert_eq!(status, 0, "the system clock that counts sleep is missing");
-        Self(Duration::new(now.tv_sec as u64, now.tv_nsec as u32))
+        Self(BEFORE_BOOT + Duration::new(now.tv_sec as u64, now.tv_nsec as u32))
     }
 
     /// The time that passed since `earlier`, or zero if `earlier` is later.
@@ -76,13 +79,20 @@ mod tests {
         assert_eq!(start.duration_since(BootInstant::now()), Duration::ZERO);
     }
 
+    #[test]
+    fn names_a_moment_before_boot() {
+        let now = BootInstant::now();
+        let month = Duration::from_secs(30 * 24 * 60 * 60);
+        assert_eq!(now.duration_since(now - month), month);
+    }
+
     /// `/proc/uptime` is the kernel's own figure for the time since boot, sleep included.
     #[cfg(target_os = "linux")]
     #[test]
     fn is_the_time_since_boot_with_sleep() {
         let text = std::fs::read_to_string("/proc/uptime").unwrap();
         let uptime: f64 = text.split_whitespace().next().unwrap().parse().unwrap();
-        let ours = BootInstant::now().0.as_secs_f64();
+        let ours = (BootInstant::now().0 - BEFORE_BOOT).as_secs_f64();
         assert!((ours - uptime).abs() < 5.0, "{ours} against {uptime}");
     }
 
@@ -106,7 +116,7 @@ mod tests {
             mach_continuous_time()
         };
         let nanos = u128::from(ticks) * u128::from(base.numer) / u128::from(base.denom);
-        let ours = BootInstant::now().0.as_nanos();
+        let ours = (BootInstant::now().0 - BEFORE_BOOT).as_nanos();
         assert!(
             ours.abs_diff(nanos) < 5_000_000_000,
             "{ours} against {nanos}"
