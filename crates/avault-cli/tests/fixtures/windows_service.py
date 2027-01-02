@@ -41,7 +41,7 @@ def call(payload, lifetime=None, command=False, private=False):
     finally:
         if handle is not None:
             handle.close()
-    out, err = p.communicate(json.dumps(payload).encode(), timeout=30)
+    out, err = p.communicate(json.dumps(payload).encode(), timeout=75)
     assert p.returncode == 0 and not err
     if command:
         assert out == b'child-stream'
@@ -51,8 +51,19 @@ def call(payload, lifetime=None, command=False, private=False):
     assert b'SECRETVALUE' not in out and b'ops_' not in out
     reply = json.loads(out)
     assert sum(reply['requests_by_source'].values()) == reply['requests']
+    if not reply['ok'] and reply.get('code') not in ('cannot_open', 'not_to_file', 'helper_unavailable'):
+        raise AssertionError(fixed_failure(reply))
     assert reply['one_shot_sources'] == ([source] if private else [])
     return reply
+
+
+def fixed_failure(reply):
+    # Fixed diagnostics only; never include payloads or responses in assertion errors.
+    codes = ('helper_unavailable', 'pipe_untrusted', 'cannot_open', 'session_unavailable',
+             'failed', 'busy', 'token_refused', 'unreachable')
+    code = reply.get('code')
+    stage = {0: 'before open', 1: 'open dispatched', 2: 'open answered'}.get(reply.get('requests'), 'other')
+    return (code if code in codes else 'unexpected result', stage)
 
 
 kernel = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -99,7 +110,8 @@ def deny_write():
 def period_change(field, private):
     # Real period rollover (the fixture's period is 60). Start 35 seconds before
     # the boundary. Nothing may hold the sole connection during the wait.
-    time.sleep((25 - time.time()) % 60)
+    # The offline peer deliberately spends eight seconds in each SDK open.
+    time.sleep(((17 if private else 25) - time.time()) % 60)
     request = dict(field, type='totp', field_id='TOTP_x', min_ttl_secs=40)
     starts = []
     costs = []
@@ -145,7 +157,8 @@ def main():
                'blind_box': blind, 'protected_receiver': key['protected_receiver']}
     read, life = pipe()
     answer = call(request, read)
-    assert answer['ok'] and answer['requests'] == 2
+    assert answer['ok'], fixed_failure(answer)
+    assert answer['requests'] == 2, 'unexpected discovery cost'
     h = process(answer['result']['pid'])
     sealed = answer['result']['envelope']
     assert sealed['scheme'] == json.loads(sealed['wrap_meta'])['scheme'] == 'machine-dpapi-aesgcm-v1'
@@ -183,7 +196,9 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
         jobs = [workers.submit(call, ensure, read) for read, _ in pipes]
         results = [job.result() for job in jobs]
-    assert sum(r['requests'] for r in results) == 2
+    for result in results:
+        assert result['ok'], fixed_failure(result)
+    assert sorted(r['requests'] for r in results) == [0, 2]
     (winner,) = [i for i, r in enumerate(results) if r['result']['started']]
     h = process(results[winner]['result']['pid'])
     pipes[1 - winner][1].close()

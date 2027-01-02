@@ -86,40 +86,57 @@ struct Start<'a> {
     once: Option<&'a str>,
 }
 
+const PROOF: u64 = 6;
+const OPEN: u64 = 50;
+const COMMIT: u64 = 6;
+
+enum Link {
+    Bootstrap,
+    Ensure,
+    Delivery,
+}
+
 struct Channel {
     io: Pair,
     records: Records,
 }
 impl Channel {
-    fn prove(mut io: Pair, start: Start<'_>, private: bool) -> Result<Self> {
-        let bootstrap = if private {
-            Some(serialize(&start)?)
-        } else {
-            None
+    fn prove(mut io: Pair, start: Start<'_>, link: Link) -> Result<Self> {
+        // A successful owner-checked open can precede the winner's SDK open.
+        // Its first random is the readiness signal on this very handle. Only
+        // ensure waits through bootstrap; never send a proof twice or redial.
+        let (bootstrap, hello_limit) = match link {
+            Link::Bootstrap => (Some(serialize(&start)?), PROOF),
+            Link::Ensure => (None, PROOF + OPEN + COMMIT),
+            Link::Delivery => (None, PROOF),
         };
-        let token = Zeroizing::new(start.token.as_bytes().to_vec());
-        let source = start.source.to_owned();
-        let ids = start.vaults.unwrap_or_default().to_vec();
-        let pin = pin()?;
-        bounded(6, move || {
+        let (mut io, salt) = bounded(hello_limit, move || {
             if let Some(body) = bootstrap {
                 io.write_all(&(body.len() as u32).to_be_bytes())
                     .and_then(|()| io.write_all(&body))
                     .map_err(|_| Code::Failed)?;
             }
-            let records = Records::prove(&mut io, &token, &source, pin, &ids)?;
+            let salt = Records::hello(&mut io)?;
+            Ok((io, salt))
+        })?;
+        let token = Zeroizing::new(start.token.as_bytes().to_vec());
+        let source = start.source.to_owned();
+        let ids = start.vaults.unwrap_or_default().to_vec();
+        let pin = pin()?;
+        bounded(PROOF, move || {
+            let records = Records::prove(&mut io, &salt, &token, &source, pin, &ids)?;
             Ok(Self { io, records })
         })
     }
     fn request(mut self, body: Frame, open: bool) -> Result<(Self, Frame)> {
-        bounded(if open { 50 } else { 30 }, move || {
+        bounded(if open { OPEN } else { 30 }, move || {
             self.records.send(&mut self.io, &body)?;
             let answer = self.records.receive(&mut self.io, 1, 1_000_000)?;
             Ok((self, answer))
         })
     }
     fn commit(mut self) -> Result<()> {
-        bounded(6, move || {
+        bounded(COMMIT, move || {
             self.records.send(&mut self.io, b"commit")?;
             if self.records.receive(&mut self.io, 5, 5)?.as_slice() != b"ready" {
                 return Err(Code::Failed);
@@ -160,7 +177,7 @@ pub(super) fn start<T>(
         child.output.try_clone().map_err(|_| Code::Failed)?,
         child.input.try_clone().map_err(|_| Code::Failed)?,
     );
-    let channel = match Channel::prove(io, plan, true) {
+    let channel = match Channel::prove(io, plan, Link::Bootstrap) {
         Err(_) if child.lost_claim() => return Ok(None),
         answer => answer?,
     };
@@ -184,7 +201,7 @@ pub(super) struct Client {
     channel: Option<Channel>,
 }
 impl Client {
-    fn prove(file: File, env: &SourceEnvelope, token: &[u8]) -> Result<Self> {
+    fn prove(file: File, env: &SourceEnvelope, token: &[u8], link: Link) -> Result<Self> {
         let plan = Start {
             source: env.source(),
             token: check_token(token)?,
@@ -193,7 +210,7 @@ impl Client {
             once: None,
         };
         let io = Pair(file.try_clone().map_err(|_| Code::Failed)?, file);
-        let channel = Channel::prove(io, plan, false)?;
+        let channel = Channel::prove(io, plan, link)?;
         Ok(Self {
             source: env.source().into(),
             id: 0,
@@ -213,7 +230,7 @@ impl Client {
         if once.is_some() {
             usage.private.insert(env.source().into());
         }
-        let client = Self::prove(file, env, token)?;
+        let client = Self::prove(file, env, token, Link::Delivery)?;
         usage.admitted = true;
         Ok(client)
     }
@@ -236,7 +253,7 @@ pub(super) fn ensure(usage: &mut Usage, env: &SourceEnvelope, token: &[u8]) -> R
     let id = env.source();
     let once = match os::connect(id, None) {
         Ok(file) => {
-            Client::prove(file, env, token)?;
+            Client::prove(file, env, token, Link::Ensure)?;
             return Ok(json!({"started":false}));
         }
         Err(PipeError::Untrusted) => return Err(Code::PipeUntrusted),
@@ -262,7 +279,12 @@ pub(super) fn ensure(usage: &mut Usage, env: &SourceEnvelope, token: &[u8]) -> R
     if once.is_some() {
         return Err(Code::Failed);
     }
-    Client::connect(usage, env, token)?;
+    let winner = os::connect(id, None).map_err(|err| match err {
+        PipeError::Untrusted => Code::PipeUntrusted,
+        PipeError::Busy => Code::Busy,
+        PipeError::Missing | PipeError::OwnDenied => Code::HelperUnavailable,
+    })?;
+    Client::prove(winner, env, token, Link::Ensure)?;
     Ok(json!({"started":false}))
 }
 

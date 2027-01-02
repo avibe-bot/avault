@@ -54,13 +54,7 @@ impl Records {
         })
     }
 
-    pub(super) fn prove(
-        io: &mut (impl Read + Write),
-        token: &[u8],
-        source: &str,
-        pin: &str,
-        ids: &[String],
-    ) -> Result<Self> {
+    pub(super) fn hello(io: &mut (impl Read + Write)) -> Result<[u8; 64]> {
         let mut salt = [0; 64];
         OsRng
             .try_fill_bytes(&mut salt[..32])
@@ -69,7 +63,18 @@ impl Records {
             .and_then(|()| io.write_all(&salt[..32]))
             .map_err(|_| Code::Failed)?;
         io.read_exact(&mut salt[32..]).map_err(|_| Code::Failed)?;
-        let secret = key(token, &salt, source)?;
+        Ok(salt)
+    }
+
+    pub(super) fn prove(
+        io: &mut (impl Read + Write),
+        salt: &[u8; 64],
+        token: &[u8],
+        source: &str,
+        pin: &str,
+        ids: &[String],
+    ) -> Result<Self> {
+        let secret = key(token, salt, source)?;
         let mut session = Self::new(&secret, pin, ids)?;
         session.send(io, b"client")?;
         if session.receive(io, 6, 6)?.as_slice() != b"helper" {
