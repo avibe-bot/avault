@@ -43,7 +43,7 @@ type fakeWorld struct {
 	entries  []entryInfo
 	items    map[string]itemInfo
 	failing  map[string]error // by call name; a plain failure that the network does not explain
-	hang     chan struct{}    // when set, Overview and Item wait for it
+	hang     chan struct{}    // when set, Vaults and Item wait for it
 	connects int
 	calls    []string
 	onCall   func(name string)
@@ -90,6 +90,8 @@ func (n fakeNetwork) RoundTrip(request *http.Request) (*http.Response, error) {
 	switch state {
 	case "down":
 		return nil, errors.New(sdkText + " dial tcp: no route to host")
+	case "broken body":
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: brokenBody{}}, nil
 	case "401":
 		return answer(401)
 	case "429":
@@ -99,6 +101,13 @@ func (n fakeNetwork) RoundTrip(request *http.Request) (*http.Response, error) {
 	}
 	return answer(200)
 }
+
+type brokenBody struct{}
+
+func (brokenBody) Read([]byte) (int, error) {
+	return 0, errors.New(sdkText + " connection reset by peer")
+}
+func (brokenBody) Close() error { return nil }
 
 // ask is one HTTP request of the fake SDK.
 func (w *fakeWorld) ask(name string) error {
@@ -119,6 +128,9 @@ func (w *fakeWorld) ask(name string) error {
 	}
 	if response.StatusCode != 200 {
 		return fmt.Errorf("%s status %d", sdkText, response.StatusCode)
+	}
+	if _, err := io.ReadAll(response.Body); err != nil {
+		return errors.New(sdkText + " could not read the answer")
 	}
 	return planned
 }
@@ -148,6 +160,7 @@ func (w *fakeWorld) connect(ctx context.Context, token string) (backend, error) 
 type fakeBackend struct{ world *fakeWorld }
 
 func (b *fakeBackend) Vaults(ctx context.Context) ([]vaultInfo, error) {
+	b.world.wait(ctx)
 	if err := b.world.ask("vaults"); err != nil {
 		return nil, err
 	}
@@ -155,23 +168,6 @@ func (b *fakeBackend) Vaults(ctx context.Context) ([]vaultInfo, error) {
 	defer b.world.mutex.Unlock()
 	return append([]vaultInfo(nil), b.world.vaults...), nil
 }
-
-func (b *fakeBackend) Overview(ctx context.Context, vaultID string) (vaultInfo, error) {
-	b.world.wait(ctx)
-	if err := b.world.ask("overview"); err != nil {
-		return vaultInfo{}, err
-	}
-	b.world.mutex.Lock()
-	defer b.world.mutex.Unlock()
-	for _, vault := range b.world.vaults {
-		if vault.ID == vaultID {
-			return vault, nil
-		}
-	}
-	return vaultInfo{}, errors.New(sdkText + " no such vault")
-}
-
-func (b *fakeBackend) MayWrite(ctx context.Context, vaultID string) *bool { return nil }
 
 func (b *fakeBackend) Entries(ctx context.Context, vaultID string) ([]entryInfo, error) {
 	if err := b.world.ask("entries"); err != nil {
@@ -215,7 +211,7 @@ func begin(t *testing.T, world *fakeWorld, tune func(*server)) *session {
 	srv := &server{
 		in: inRead, out: outWrite,
 		helper:     &helper{way: world.way, connect: world.connect},
-		openWithin: 2 * time.Second, otherWithin: 2 * time.Second, idleEnd: time.Minute,
+		openWithin: 2 * time.Second, otherWithin: 2 * time.Second, writeWithin: 2 * time.Second, idleEnd: time.Minute,
 	}
 	if tune != nil {
 		tune(srv)
@@ -301,6 +297,15 @@ func wantCode(t *testing.T, answer map[string]any, code string) {
 	}
 }
 
+func firstVault(t *testing.T, answer map[string]any) map[string]any {
+	t.Helper()
+	vaults, _ := answer["vaults"].([]any)
+	if len(vaults) == 0 {
+		t.Fatalf("no vaults in %v", answer)
+	}
+	return vaults[0].(map[string]any)
+}
+
 func TestOpenOneVault(t *testing.T) {
 	s := begin(t, newWorld(), nil)
 	answer := s.ask(`{"op":"open","token":"` + goodToken + `"}`)
@@ -310,38 +315,57 @@ func TestOpenOneVault(t *testing.T) {
 	if mayWrite, present := answer["may_write"]; !present || mayWrite != nil {
 		t.Fatalf("may_write must be there and null: %v", answer)
 	}
-	vault := answer["vault"].(map[string]any)
-	if vault["id"] != vaultA || vault["title"] != "Avibe Test" || vault["content_version"] != float64(14) {
-		t.Fatalf("vault: %v", vault)
+	vault := firstVault(t, answer)
+	if len(answer["vaults"].([]any)) != 1 || vault["id"] != vaultA || vault["title"] != "Avibe Test" || vault["content_version"] != float64(14) {
+		t.Fatalf("vaults: %v", answer)
 	}
 	s.goesOn()
 	s.to.Close()
 	s.ended(exitEnded)
 }
 
-func TestOpenSeveralVaultsAsksToChoose(t *testing.T) {
+// Every vault the token opens comes in: there is nothing to choose.
+func TestOpenBindsEveryVaultTheTokenOpens(t *testing.T) {
 	world := newWorld()
-	world.vaults = append(world.vaults, vaultInfo{ID: vaultB, Title: "Other"})
+	world.vaults = []vaultInfo{{ID: vaultB, Title: "Other", ContentVersion: 3}, world.vaults[0], {ID: "not-an-id", Title: "left out"}}
 	s := begin(t, world, nil)
 	answer := s.ask(`{"op":"open","token":"` + goodToken + `"}`)
-	wantCode(t, answer, codeChooseVault)
-	if vaults := answer["vaults"].([]any); len(vaults) != 2 || vaults[1].(map[string]any)["id"] != vaultB {
-		t.Fatalf("vaults: %v", answer)
+	vaults := answer["vaults"].([]any)
+	if answer["ok"] != true || len(vaults) != 2 || vaults[0].(map[string]any)["id"] != vaultA || vaults[1].(map[string]any)["id"] != vaultB {
+		t.Fatalf("both vaults, in the order of their ids: %v", answer)
 	}
+	version := s.ask(`{"op":"version"}`)
+	if numbers := version["vaults"].([]any); version["requests"] != float64(1) || len(numbers) != 2 ||
+		numbers[0].(map[string]any)["content_version"] != float64(14) || numbers[1].(map[string]any)["content_version"] != float64(3) {
+		t.Fatalf("one call gives the number of every vault: %v", version)
+	}
+	if s.ask(`{"op":"list","vault":"` + vaultB + `"}`)["ok"] != true {
+		t.Fatal("the second vault is listed too")
+	}
+	s.to.Close()
 	s.ended(exitEnded)
 }
 
-func TestOpenNamedVault(t *testing.T) {
+// Started with the list out of avault's envelope, the helper is bound to exactly that list, whatever
+// else the token opens by then.
+func TestOpenWithAListIsBoundToIt(t *testing.T) {
 	world := newWorld()
 	world.vaults = append(world.vaults, vaultInfo{ID: vaultB, Title: "Other", ContentVersion: 3})
 	s := begin(t, world, nil)
-	answer := s.ask(`{"op":"open","token":"` + goodToken + `","vault":"` + vaultB + `"}`)
-	if answer["ok"] != true || answer["vault"].(map[string]any)["id"] != vaultB {
+	answer := s.ask(`{"op":"open","token":"` + goodToken + `","vaults":["` + vaultB + `"]}`)
+	if vaults := answer["vaults"].([]any); answer["ok"] != true || len(vaults) != 1 || firstVault(t, answer)["id"] != vaultB {
 		t.Fatalf("open: %v", answer)
 	}
+	if numbers := s.ask(`{"op":"version"}`)["vaults"].([]any); len(numbers) != 1 {
+		t.Fatalf("a vault outside the list is not named upward: %v", numbers)
+	}
+	// Asking for the other one is not a question to answer.
+	s.send(`{"id":9,"op":"list","vault":"` + vaultA + `"}`)
+	wantCode(t, s.receive(), codeFailed)
+	s.ended(exitBroken)
 
 	gone := begin(t, newWorld(), nil)
-	wantCode(t, gone.ask(`{"op":"open","token":"`+goodToken+`","vault":"`+vaultB+`"}`), codeVaultGone)
+	wantCode(t, gone.ask(`{"op":"open","token":"`+goodToken+`","vaults":["`+vaultB+`"]}`), codeVaultGone)
 	gone.ended(exitEnded)
 
 	world = newWorld()
@@ -349,6 +373,77 @@ func TestOpenNamedVault(t *testing.T) {
 	none := begin(t, world, nil)
 	wantCode(t, none.ask(`{"op":"open","token":"`+goodToken+`"}`), codeVaultGone)
 	none.ended(exitEnded)
+}
+
+func TestMoreVaultsThanTheLimitHasACodeOfItsOwn(t *testing.T) {
+	world := newWorld()
+	world.vaults = nil
+	for index := 0; index <= maxVaults; index++ {
+		world.vaults = append(world.vaults, vaultInfo{ID: fmt.Sprintf("v%025d", index), Title: "v"})
+	}
+	s := begin(t, world, nil)
+	wantCode(t, s.ask(`{"op":"open","token":"`+goodToken+`"}`), codeTooMany)
+	s.ended(exitEnded)
+}
+
+// A vault of the list that 1Password no longer gives is about that vault alone.
+func TestALostVaultLeavesTheOthers(t *testing.T) {
+	world := newWorld()
+	second := world.items[itemLogin]
+	world.vaults = append(world.vaults, vaultInfo{ID: vaultB, Title: "Other", ContentVersion: 3})
+	s := begin(t, world, nil)
+	s.open()
+	world.mutex.Lock()
+	world.vaults = world.vaults[:1]
+	world.mutex.Unlock()
+	if numbers := s.ask(`{"op":"version"}`)["vaults"].([]any); len(numbers) != 1 || numbers[0].(map[string]any)["id"] != vaultA {
+		t.Fatalf("the lost vault is missing from the answer, the other is there: %v", numbers)
+	}
+	for _, request := range []string{
+		`{"op":"list","vault":"` + vaultB + `"}`,
+		`{"op":"read","vault":"` + vaultB + `","item":"` + second.ID + `","fields":["password"]}`,
+	} {
+		answer := s.ask(request)
+		wantCode(t, answer, codeVaultGone)
+		if answer["requests"] != float64(1) {
+			t.Fatalf("a lost vault costs one look and no new client: %v", answer)
+		}
+	}
+	if world.connects != 1 {
+		t.Fatalf("connects: %d", world.connects)
+	}
+	if s.ask(`{"op":"read","vault":"` + vaultA + `","item":"` + itemLogin + `","fields":["password"]}`)["ok"] != true {
+		t.Fatal("the other vault goes on")
+	}
+	s.raw = bytes.ReplaceAll(s.raw, []byte(base64.StdEncoding.EncodeToString([]byte(secretText))), nil)
+	s.to.Close()
+	s.ended(exitEnded)
+}
+
+// Two vaults at the SAME number: what is known of one must never stand for the other.
+func TestTwoVaultsAtTheSameNumberAreKeptApart(t *testing.T) {
+	world := newWorld()
+	world.vaults = append(world.vaults, vaultInfo{ID: vaultB, Title: "Other", ContentVersion: 14})
+	s := begin(t, world, nil)
+	s.open()
+	// The entry is active in the one vault the fake lists; its list is remembered for vault A.
+	if s.ask(`{"op":"read","vault":"` + vaultA + `","item":"` + itemLogin + `","fields":["username"]}`)["ok"] != true {
+		t.Fatal("read from A")
+	}
+	world.mutex.Lock()
+	world.entries = nil // from here on no vault lists the entry
+	world.calls = nil
+	world.mutex.Unlock()
+	// B stands at the same number as A: A's remembered list must not answer for B.
+	wantCode(t, s.ask(`{"op":"read","vault":"`+vaultB+`","item":"`+itemLogin+`","fields":["username"]}`), codeNotFound)
+	world.mutex.Lock()
+	calls := strings.Join(world.calls, " ")
+	world.mutex.Unlock()
+	if calls != "vaults entries" {
+		t.Fatalf("B is listed by itself and the entry is not asked for: %q", calls)
+	}
+	s.to.Close()
+	s.ended(exitEnded)
 }
 
 func TestOpenRefusals(t *testing.T) {
@@ -398,7 +493,7 @@ func TestVersionAndList(t *testing.T) {
 	s.open()
 
 	version := s.ask(`{"op":"version"}`)
-	if version["ok"] != true || version["content_version"] != float64(14) || version["requests"] != float64(1) {
+	if version["ok"] != true || firstVault(t, version)["content_version"] != float64(14) || version["requests"] != float64(1) {
 		t.Fatalf("version: %v", version)
 	}
 
@@ -412,7 +507,7 @@ func TestVersionAndList(t *testing.T) {
 		}
 	}
 	world.mutex.Unlock()
-	list := s.ask(`{"op":"list"}`)
+	list := s.ask(`{"op":"list","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa"}`)
 	if list["ok"] != true || list["content_version"] != float64(14) || list["requests"] != float64(2) {
 		t.Fatalf("list: %v", list)
 	}
@@ -440,9 +535,14 @@ func TestVersionAndList(t *testing.T) {
 func TestItemNamesFieldsAndGivesNoValue(t *testing.T) {
 	s := begin(t, newWorld(), nil)
 	s.open()
-	answer := s.ask(`{"op":"item","item":"` + itemLogin + `"}`)
-	if answer["ok"] != true || answer["requests"] != float64(1) {
+	// The version, the list of active entries (not yet known for this version), the item.
+	answer := s.ask(`{"op":"item","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `"}`)
+	if answer["ok"] != true || answer["requests"] != float64(3) {
 		t.Fatalf("item: %v", answer)
+	}
+	// The version stands still: the list is not read again.
+	if again := s.ask(`{"op":"item","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `"}`); again["requests"] != float64(2) {
+		t.Fatalf("item again: %v", again)
 	}
 	item := answer["item"].(map[string]any)
 	fields := item["fields"].([]any)
@@ -465,12 +565,12 @@ func TestItemNamesFieldsAndGivesNoValue(t *testing.T) {
 func TestRead(t *testing.T) {
 	s := begin(t, newWorld(), nil)
 	s.open()
-	answer := s.ask(`{"op":"read","item":"` + itemLogin + `","fields":["password","TOTP_x","nope","extra","big"]}`)
-	if answer["ok"] != true || answer["content_version"] != float64(14) || answer["item_version"] != float64(7) || answer["requests"] != float64(2) {
+	answer := s.ask(`{"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":["password","TOTP_x","nope","extra","big"]}`)
+	if answer["ok"] != true || answer["content_version"] != float64(14) || answer["item_version"] != float64(7) || answer["requests"] != float64(3) {
 		t.Fatalf("read: %v", answer)
 	}
-	if calls := s.world.calls; calls[len(calls)-2] != "overview" || calls[len(calls)-1] != "item" {
-		t.Fatalf("the version is read before the item: %v", calls)
+	if calls := strings.Join(s.world.calls, " "); !strings.HasSuffix(calls, "vaults entries item") {
+		t.Fatalf("the version is read first, then the list of active entries, then the item: %v", calls)
 	}
 	values := answer["values"].([]any)
 	password := values[0].(map[string]any)
@@ -498,7 +598,7 @@ func TestLimit(t *testing.T) {
 	s := begin(t, world, nil)
 	s.open()
 	world.mutex.Lock()
-	world.failing["overview"] = &onepassword.RateLimitExceededError{}
+	world.failing["vaults"] = &onepassword.RateLimitExceededError{}
 	world.mutex.Unlock()
 	wantCode(t, s.ask(`{"op":"version"}`), codeLimit)
 
@@ -557,10 +657,71 @@ func TestVaultGone(t *testing.T) {
 	s.ended(exitEnded)
 }
 
+// An archived entry is no longer in the list of active ones. 1Password may still hand it out by its
+// id: the helper must not ask for it.
+func TestAnArchivedEntryIsNotRead(t *testing.T) {
+	world := newWorld()
+	s := begin(t, world, nil)
+	s.open()
+	if s.ask(`{"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":["password"]}`)["ok"] != true {
+		t.Fatal("the active entry should be read")
+	}
+	// Archived: gone from the list, the version moves, and the item is still there by its id.
+	world.mutex.Lock()
+	world.entries = nil
+	world.vaults[0].ContentVersion = 15
+	world.calls = nil
+	world.mutex.Unlock()
+	for _, request := range []string{
+		`{"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":["password"]}`,
+		`{"op":"item","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `"}`,
+	} {
+		wantCode(t, s.ask(request), codeNotFound)
+	}
+	world.mutex.Lock()
+	calls := strings.Join(world.calls, " ")
+	world.mutex.Unlock()
+	if calls != "vaults entries vaults" {
+		t.Fatalf("an archived entry must not be asked for, and the list is read once for a version: %q", calls)
+	}
+	s.raw = bytes.ReplaceAll(s.raw, []byte(base64.StdEncoding.EncodeToString([]byte(secretText))), nil)
+	s.to.Close()
+	s.ended(exitEnded)
+}
+
+// Two fields of one id: which is meant cannot be told, so neither goes out.
+func TestAFieldIdCarriedTwiceIsNotGivenOut(t *testing.T) {
+	world := newWorld()
+	login := world.items[itemLogin]
+	login.Fields = append(login.Fields, fieldInfo{ID: "password", Title: "another", Type: "Concealed", Value: "OTHERVALUE"})
+	world.items[itemLogin] = login
+	s := begin(t, world, nil)
+	s.open()
+	values := s.ask(`{"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":["password","username"]}`)["values"].([]any)
+	password := values[0].(map[string]any)
+	if password["failed"] != true || password["value"] != nil {
+		t.Fatalf("a doubled field must fail: %v", password)
+	}
+	if values[1].(map[string]any)["value"] == nil {
+		t.Fatalf("the other field is given: %v", values[1])
+	}
+	fields := s.ask(`{"op":"item","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `"}`)["item"].(map[string]any)["fields"].([]any)
+	for _, field := range fields {
+		if field.(map[string]any)["id"] == "password" {
+			t.Fatalf("a doubled field is left out of the listing: %v", fields)
+		}
+	}
+	if bytes.Contains(s.raw, []byte("OTHERVALUE")) {
+		t.Fatal("the other value of the doubled field went out")
+	}
+	s.to.Close()
+	s.ended(exitEnded)
+}
+
 func TestItemGoneIsNotFoundAndTheHelperGoesOn(t *testing.T) {
 	s := begin(t, newWorld(), nil)
 	s.open()
-	answer := s.ask(`{"op":"read","item":"` + itemGone + `","fields":["password"]}`)
+	answer := s.ask(`{"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemGone + `","fields":["password"]}`)
 	wantCode(t, answer, codeNotFound)
 	if s.world.connects != 1 {
 		t.Fatalf("an item that is gone needs no fresh client")
@@ -579,15 +740,15 @@ func TestUnknownFailureIsFailedAndNeverAGoodProof(t *testing.T) {
 	world.mutex.Lock()
 	world.failing["item"] = errors.New(sdkText + " something new")
 	world.mutex.Unlock()
-	wantCode(t, s.ask(`{"op":"read","item":"`+itemLogin+`","fields":["password"]}`), codeFailed)
+	wantCode(t, s.ask(`{"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"`+itemLogin+`","fields":["password"]}`), codeFailed)
 
 	world.mutex.Lock()
 	delete(world.failing, "item")
-	world.failing["overview"] = errors.New(sdkText + " something new")
+	world.failing["vaults"] = errors.New(sdkText + " something new")
 	world.mutex.Unlock()
 	answer := s.ask(`{"op":"version"}`)
 	wantCode(t, answer, codeFailed)
-	if _, has := answer["content_version"]; has {
+	if _, has := answer["vaults"]; has {
 		t.Fatalf("a failure carries no version: %v", answer)
 	}
 	s.goesOn()
@@ -616,19 +777,26 @@ func TestBrokenRequestsEndTheHelper(t *testing.T) {
 		opened bool
 		body   string
 	}{
-		"before open":      {false, `{"id":1,"op":"version"}`},
-		"unknown op":       {true, `{"id":2,"op":"resolve"}`},
-		"unknown member":   {true, `{"id":2,"op":"version","path":"/etc"}`},
-		"no id":            {true, `{"op":"version"}`},
-		"not an object":    {true, `[1]`},
-		"two objects":      {true, `{"id":2,"op":"version"}{"id":3,"op":"version"}`},
-		"second open":      {true, `{"id":2,"op":"open","token":"` + goodToken + `"}`},
-		"vault after open": {true, `{"id":2,"op":"list","vault":"` + vaultB + `"}`},
-		"bad item id":      {true, `{"id":2,"op":"item","item":"../../etc/passwd"}`},
-		"no fields":        {true, `{"id":2,"op":"read","item":"` + itemLogin + `","fields":[]}`},
-		"double field":     {true, `{"id":2,"op":"read","item":"` + itemLogin + `","fields":["a","a"]}`},
-		"control in field": {true, `{"id":2,"op":"read","item":"` + itemLogin + `","fields":["a\u0000"]}`},
-		"bad vault form":   {false, `{"id":1,"op":"open","token":"` + goodToken + `","vault":"Avibe Test"}`},
+		"before open":       {false, `{"id":1,"op":"version"}`},
+		"unknown op":        {true, `{"id":2,"op":"resolve"}`},
+		"unknown member":    {true, `{"id":2,"op":"version","path":"/etc"}`},
+		"no id":             {true, `{"op":"version"}`},
+		"not an object":     {true, `[1]`},
+		"two objects":       {true, `{"id":2,"op":"version"}{"id":3,"op":"version"}`},
+		"second open":       {true, `{"id":2,"op":"open","token":"` + goodToken + `"}`},
+		"unbound vault":     {true, `{"id":2,"op":"list","vault":"` + vaultB + `"}`},
+		"list, no vault":    {true, `{"id":2,"op":"list"}`},
+		"version, a vault":  {true, `{"id":2,"op":"version","vault":"` + vaultA + `"}`},
+		"vaults after open": {true, `{"id":2,"op":"version","vaults":["` + vaultA + `"]}`},
+		"vaults unsorted":   {false, `{"id":1,"op":"open","token":"` + goodToken + `","vaults":["` + vaultB + `","` + vaultA + `"]}`},
+		"vaults doubled":    {false, `{"id":1,"op":"open","token":"` + goodToken + `","vaults":["` + vaultA + `","` + vaultA + `"]}`},
+		"vaults empty":      {false, `{"id":1,"op":"open","token":"` + goodToken + `","vaults":[]}`},
+		"vaults, not ids":   {false, `{"id":1,"op":"open","token":"` + goodToken + `","vaults":["Avibe Test"]}`},
+		"bad item id":       {true, `{"id":2,"op":"item","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"../../etc/passwd"}`},
+		"no fields":         {true, `{"id":2,"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":[]}`},
+		"double field":      {true, `{"id":2,"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":["a","a"]}`},
+		"control in field":  {true, `{"id":2,"op":"read","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa","item":"` + itemLogin + `","fields":["a\u0000"]}`},
+		"bad vault form":    {false, `{"id":1,"op":"open","token":"` + goodToken + `","vault":"Avibe Test"}`},
 	}
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -675,6 +843,37 @@ func TestEndOfInputEndsAtOnceAlsoInTheMiddleOfARequest(t *testing.T) {
 	}
 }
 
+// avault ends the helper by closing its input. That must work also while an answer waits to be
+// taken: here nobody reads the helper's output.
+func TestEndOfInputEndsAlsoWhileAnAnswerIsNotTaken(t *testing.T) {
+	s := begin(t, newWorld(), nil)
+	s.send(`{"id":1,"op":"open","token":"` + goodToken + `"}`)
+	time.Sleep(60 * time.Millisecond)
+	started := time.Now()
+	s.to.Close()
+	s.ended(exitEnded)
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("ending took %v", took)
+	}
+}
+
+func TestAnAnswerNobodyTakesEndsTheHelper(t *testing.T) {
+	s := begin(t, newWorld(), func(srv *server) { srv.writeWithin = 80 * time.Millisecond })
+	s.send(`{"id":1,"op":"open","token":"` + goodToken + `"}`)
+	s.ended(exitBroken)
+}
+
+// The headers came and the connection broke while the body was read: no answer, not a refusal.
+func TestABrokenBodyIsUnreachableNotARefusal(t *testing.T) {
+	world := newWorld()
+	world.net = "broken body"
+	s := begin(t, world, nil)
+	wantCode(t, s.ask(`{"op":"open","token":"`+goodToken+`"}`), codeUnreachable)
+	s.goesOn()
+	s.to.Close()
+	s.ended(exitEnded)
+}
+
 func TestDeadlineAnswersUnreachableAndEnds(t *testing.T) {
 	world := newWorld()
 	s := begin(t, world, func(srv *server) { srv.otherWithin = 80 * time.Millisecond })
@@ -714,7 +913,7 @@ func TestTooLarge(t *testing.T) {
 	}
 	s := begin(t, world, nil)
 	s.open()
-	answer := s.ask(`{"op":"list"}`)
+	answer := s.ask(`{"op":"list","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa"}`)
 	wantCode(t, answer, codeTooLarge)
 	if answer["requests"] != float64(2) {
 		t.Fatalf("what was asked is counted also when the answer is too large: %v", answer)
@@ -726,7 +925,7 @@ func TestTooLarge(t *testing.T) {
 		world.entries = append(world.entries, entryInfo{ID: fmt.Sprintf("e%025d", index), Title: "t"})
 	}
 	world.mutex.Unlock()
-	wantCode(t, s.ask(`{"op":"list"}`), codeTooLarge)
+	wantCode(t, s.ask(`{"op":"list","vault":"aaaaaaaaaaaaaaaaaaaaaaaaaa"}`), codeTooLarge)
 	s.goesOn()
 	s.to.Close()
 	s.ended(exitEnded)
@@ -747,6 +946,8 @@ func TestOnlyProxyVariablesAreKept(t *testing.T) {
 			os.Setenv(name, value)
 		}
 	}()
+	// Whatever proxy this machine itself is behind must not decide the test.
+	os.Clearenv()
 	os.Setenv("HTTPS_PROXY", "http://proxy.example:8080")
 	os.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "must-go")
 	os.Setenv("HOME", "/somewhere")

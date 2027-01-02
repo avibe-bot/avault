@@ -40,20 +40,6 @@ func (b *sdkBackend) Vaults(ctx context.Context) ([]vaultInfo, error) {
 	return out, nil
 }
 
-func (b *sdkBackend) Overview(ctx context.Context, vaultID string) (vaultInfo, error) {
-	vault, err := b.client.Vaults().GetOverview(ctx, vaultID)
-	if err != nil {
-		return vaultInfo{}, err
-	}
-	return vaultOf(vault), nil
-}
-
-// MayWrite answers nil: the SDK (v0.5.0) can name the accessors of a vault and what each may do, but
-// not which of them this token is. Nothing is guessed from that, and nothing is tried out.
-func (b *sdkBackend) MayWrite(ctx context.Context, vaultID string) *bool {
-	return nil
-}
-
 func websitesOf(websites []onepassword.Website) []string {
 	out := make([]string, 0, len(websites))
 	for _, website := range websites {
