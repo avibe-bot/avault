@@ -55,7 +55,7 @@ def answer(req):
             trace('bound')
         else:
             trace('discover')
-        return dict(protocol=1,requests=3,vaults=vaults,may_write=None)
+        return dict(protocol=1,requests=8,vaults=vaults,may_write=None)
     if op == 'version':
         assert set(req) == {'id','op'}
         return dict(vaults=vaults)

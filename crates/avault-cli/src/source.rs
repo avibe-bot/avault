@@ -193,7 +193,12 @@ pub(crate) fn dispatch(
         Verb::Status { envelope, probe } => {
             let slot = cache.slot(&agent.master, &envelope)?;
             if probe {
-                Flight::begin(cache, &agent.master, &slot)?.version(usage)?;
+                // Even when no vault remains the caller needs a row for each
+                // bound id. Other failures cannot establish who is missing.
+                match Flight::begin(cache, &agent.master, &slot)?.version(usage) {
+                    Ok(()) | Err(Code::VaultGone) => {}
+                    Err(err) => return Err(err.into()),
+                }
             }
             slot.status(cache)?
         }

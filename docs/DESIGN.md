@@ -1532,19 +1532,22 @@ On the authenticated agent socket, use the normal success/error frame plus a
 input, including failures. This sums the helper-reported HTTP attempts across
 open, proof, retries and reads (0 for a cache hit). A killed or broken exchange
 without a usable answer counts as **one** of unknown size, not a measured
-count. Avibe owns rate budgeting. Source replies fit 1 MiB including wrapper;
+count. Avibe owns rate budgeting. In the January 2027 trial, `open` cost 8
+requests once per helper start, `version` 1 with either one or two vaults,
+and `list` and `read` 2 each. These are observations, not constants: use the
+counts returned by the helper. Source replies fit 1 MiB including wrapper;
 otherwise `too_large`. Example frames (replace placeholders with §10.1a's
 envelope, the normal blind box and actual metadata):
 
 ```json
 {"type":"source.connect","source_id":"…","blind_box":{},"approval":{"nonce":"…","expires_at_unix":1800000300}}
-{"ok":true,"requests":3,"result":{"source_id":"…","envelope":{},"may_write":null,"vaults":[{"id":"…","title":"Example","content_version":14,"active_items":3}]}}
+{"ok":true,"requests":8,"result":{"source_id":"…","envelope":{},"may_write":null,"vaults":[{"id":"…","title":"Example","content_version":14,"active_items":3}]}}
 {"type":"source.list","envelope":{},"vault_id":"…"}
-{"ok":true,"requests":5,"result":{"content_version":14,"title":"Example","entries":[{"id":"…","title":"Example","category":"Login","hosts":["example.org"],"updated":"2027-01-02T05:16:15Z"}]}}
+{"ok":true,"requests":10,"result":{"content_version":14,"title":"Example","entries":[{"id":"…","title":"Example","category":"Login","hosts":["example.org"],"updated":"2027-01-02T05:16:15Z"}]}}
 {"type":"source.item","envelope":{},"vault_id":"…","item_id":"…"}
-{"ok":true,"requests":4,"result":{"fields":[{"id":"password","title":"Password","section":"Credentials","type":"Concealed","empty":false}]}}
+{"ok":true,"requests":11,"result":{"fields":[{"id":"password","title":"Password","section":"Credentials","type":"Concealed","empty":false}]}}
 {"type":"source.status","envelope":{},"probe":false}
-{"ok":true,"requests":0,"result":{"last_code":null,"vaults":[{"id":"…","proof_age_secs":18,"content_version":14,"held_values":1}]}}
+{"ok":true,"requests":0,"result":{"last_code":null,"vaults":[{"id":"…","gone":false,"proof_age_secs":18,"content_version":14,"held_values":1}]}}
 {"type":"source.forget","source_id":"…"}
 {"ok":true,"requests":0,"result":{"forgotten":true}}
 ```
@@ -1561,7 +1564,11 @@ envelope, the normal blind box and actual metadata):
   hosts, never URLs. `item` projects just one entry's field metadata; section
   is optional. Its whole item necessarily passes through the helper.
 - `probe:false` is local; unknown age/version/code are null. `true` requests
-  one version now. Forget cancels pending work and drops the source. Restore
+  one version now. Both return every bound id in envelope order. An id missing
+  at the last proof has `gone:true`, null version and age, and zero held
+  values. An unprobed id is not known gone (`gone:false`). If no vault remains,
+  status still returns those rows with `last_code:"vault_gone"`.
+  Forget cancels pending work and drops the source. Restore
   requires the full authentic envelope, never just the source id.
 - Fixed error codes: `unreachable`, `token_refused` (connect), `revoked`
   (including refusal of a stored token), `vault_gone`, `limit` (optional

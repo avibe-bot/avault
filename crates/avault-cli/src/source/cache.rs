@@ -88,7 +88,8 @@ impl State {
             let version = proof.and_then(|p| p.0);
             let age = proof.filter(|p| p.0.is_some()).map(|p| now.duration_since(p.1).as_secs());
             let held = self.held.keys().filter(|k| &k.0 == id).count();
-            json!({"id": id, "content_version": version, "proof_age_secs": age, "held_values": held})
+            let gone = proof.is_some() && version.is_none();
+            json!({"id": id, "gone": gone, "content_version": version, "proof_age_secs": age, "held_values": held})
         }).collect();
         json!({"vaults":vaults,"last_code":self.last})
     }
@@ -343,10 +344,11 @@ impl<'a> Flight<'a> {
     ) -> Result<(Frame, BootInstant, u64)> {
         // Only a named operation can report the loss of just one vault.
         // An error during open (even on behalf of a read) is not named.
+        let mut asked = (self.cache.clock)();
         let mut named = None;
         let result = self.ensure_open(usage).and_then(|()| {
-            let asked = (self.cache.clock)();
-            named = request.vault().map(|vault| (vault, asked));
+            asked = (self.cache.clock)();
+            named = request.vault();
             let wall = crate::current_unix_secs().map_err(|_| Code::Failed)?;
             let frame = self
                 .client
@@ -358,10 +360,17 @@ impl<'a> Flight<'a> {
         let mut s = self.slot.lock()?;
         s.last = result.as_ref().err().copied();
         if let Err(e) = result {
-            if let (Code::VaultGone, Some((vault, asked))) = (e, named) {
-                s.observe(vault, None, asked);
-            } else if e.fatal() || e == Code::VaultGone {
-                // open/version say vault_gone only when none remain.
+            if e == Code::VaultGone {
+                if let Some(vault) = named {
+                    s.observe(vault, None, asked);
+                } else {
+                    // At open/version the helper found no bound vault.
+                    for id in self.slot.envelope.vaults() {
+                        s.observe(id, None, asked);
+                    }
+                    self.client = None;
+                }
+            } else if e.fatal() {
                 s.held.clear();
                 s.proofs.clear();
                 self.client = None;
@@ -377,8 +386,14 @@ impl<'a> Flight<'a> {
         if let Err(err) = wire::validate_vaults(&v.vaults, Some(self.slot.envelope.vaults())) {
             let mut s = self.slot.lock()?;
             s.last = Some(err);
-            s.held.clear();
-            s.proofs.clear();
+            if err == Code::VaultGone {
+                for id in self.slot.envelope.vaults() {
+                    s.observe(id, None, asked);
+                }
+            } else {
+                s.held.clear();
+                s.proofs.clear();
+            }
             self.client = None;
             return Err(err);
         }
