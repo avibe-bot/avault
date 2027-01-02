@@ -151,6 +151,7 @@ jobs:
           Set-Location $env:GITHUB_WORKSPACE
           $env:AVAULT_OP_HELPER_SHA256 = $pin
           $env:AVAULT_PAIR_TEST = $root
+          $env:AVAULT_PAIR_TEST_SID = $sid
           cargo build --locked --bin avault
           if ($LASTEXITCODE) { throw 'Pinned test build failed' }
           Copy-Item target/debug/avault.exe $root

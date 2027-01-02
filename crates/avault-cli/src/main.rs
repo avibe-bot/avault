@@ -4650,6 +4650,9 @@ struct AgentTotpRequest {
     material: Material,
     #[serde(default)]
     min_ttl_secs: Option<u64>,
+    #[cfg(windows)]
+    #[serde(default)]
+    after_wait: bool,
     #[serde(default, rename = "context")]
     _context: Option<serde_json::Value>,
 }

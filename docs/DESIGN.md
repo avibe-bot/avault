@@ -1751,6 +1751,18 @@ Keep the vault binding, active-item, typed projection and TOTP checks above.
 No timer contacts 1Password. Use measured counts, since even a read can cost
 an extra list after a change.
 
+A successful `totp` read too near the boundary returns **only**
+`{"next_period":<Unix seconds>}` as its result, never the expiring code.
+That client has disconnected. Retire any private helper. The command waits
+cancellably until that instant (zero if passed; reject waits over 60 seconds,
+allow 25 ms boundary margin), holding no connection or service lock. Cancellation
+ends the use without another start. Recheck the same authorized source, ask
+the service to ensure it again under the ordinary rules, then read once with
+`after_wait:true` and the original minimum. No third attempt, no replay on
+error. A shared helper needs no new open. If private twice, there are two
+separate launches and two reads: meter every frame exactly once and retain
+both starts in the aggregate `one_shot_sources`, not a union across exchanges.
+
 - Only the service invokes a launch-capable exchange. In addition to connect,
   `{"type":"source.ensure","envelope":{}}` prepares a current source for use;
   the result identifies the ordinary pipe or returns the private `once` suffix.
@@ -1773,8 +1785,8 @@ an extra list after a change.
   `failed`, never a downgrade or an automatic replay.
 - Report `requests` and `requests_by_source` on successes **and failures**,
   including startup and private use. Charge each exchange once; add a top-level
-  `one_shot_sources` array of the affected source ids (unique, sorted; empty
-  otherwise). The service accounts for its own opens; clients account for
+  `one_shot_sources` array of the affected source ids (unique and sorted per
+  frame; empty otherwise). The service accounts for its own opens; clients account for
   their own replies. Do not replay a possibly dispatched delivery.
 - `source.forget` needs only the id, not an openable token. Fence new starts
   and cancel pending work before retirement; end the old helper on disconnect,

@@ -15,7 +15,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    time::Duration,
 };
 use zeroize::Zeroizing;
 
@@ -242,54 +241,81 @@ pub(super) fn totp(
     crate::validate_totp_min_ttl(req.min_ttl_secs, None).map_err(|_| Code::Failed)?;
     let token = super::open(unlock, &env)?;
     let mut client = Client::connect(usage, &env, &token)?;
-    for attempt in 0..2 {
-        let before = crate::current_unix_seconds().map_err(|_| Code::Failed)?;
-        let frame = client.send(
-            usage,
-            Request::Read {
-                vault: &vault_id,
-                item: &item_id,
-                fields: &[&field_id],
-                proven: None,
-            },
-        )?;
-        let reply = read(&frame)?;
-        let [value] = reply.values.as_slice() else {
-            return Err(Code::Failed);
-        };
-        value.check(&field_id, true)?;
-        let code = value.code.ok_or(Code::Failed)?;
-        if value.value.is_some()
-            || !matches!(code.len(), 6 | 8)
-            || !code.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(Code::Failed);
-        }
-        let period = value
-            .period
-            .filter(|p| (1..=300).contains(p))
-            .ok_or(Code::Failed)?;
-        let min = crate::validate_totp_min_ttl(req.min_ttl_secs, Some(period))
-            .map_err(|_| Code::Failed)?;
-        let end = before + period - before % period;
-        let now = crate::current_unix_duration().map_err(|_| Code::Failed)?;
-        if now.as_secs() < before {
-            return Err(Code::Failed);
-        }
-        if now.as_secs() < end && end - now.as_secs() >= min {
-            return Ok(
-                json!({"code":code,"period":period,"remaining_seconds":end-now.as_secs(),"expires_at_unix":end}),
-            );
-        }
-        if attempt != 0 {
-            return Err(Code::Failed);
-        }
-        drop(frame);
-        if now.as_secs() < end {
-            std::thread::sleep(
-                Duration::from_secs(end).saturating_sub(now) + Duration::from_millis(25),
-            );
-        }
+    drop(token);
+    let before = crate::current_unix_seconds().map_err(|_| Code::Failed)?;
+    let frame = client.send(
+        usage,
+        Request::Read {
+            vault: &vault_id,
+            item: &item_id,
+            fields: &[&field_id],
+            proven: None,
+        },
+    )?;
+    drop(client);
+    let reply = read(&frame)?;
+    let [value] = reply.values.as_slice() else {
+        return Err(Code::Failed);
+    };
+    value.check(&field_id, true)?;
+    let code = value.code.ok_or(Code::Failed)?;
+    if value.value.is_some()
+        || !matches!(code.len(), 6 | 8)
+        || !code.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(Code::Failed);
     }
-    Err(Code::Failed)
+    let period = value
+        .period
+        .filter(|p| (1..=300).contains(p))
+        .ok_or(Code::Failed)?;
+    let now = crate::current_unix_seconds().map_err(|_| Code::Failed)?;
+    totp_result(code, period, req.min_ttl_secs, before, now, req.after_wait)
+}
+
+// Never hold the only connection while waiting, nor let a command launch the next
+// private helper. Only a successful, too-short first read can request a fresh use.
+fn totp_result(
+    code: &str,
+    period: u64,
+    min: Option<u64>,
+    before: u64,
+    now: u64,
+    after_wait: bool,
+) -> Result<Value> {
+    let min = crate::validate_totp_min_ttl(min, Some(period)).map_err(|_| Code::Failed)?;
+    if now < before {
+        return Err(Code::Failed);
+    }
+    let end = before + period - before % period;
+    if now < end && end - now >= min {
+        return Ok(
+            json!({"code":code,"period":period,"remaining_seconds":end-now,"expires_at_unix":end}),
+        );
+    }
+    if after_wait {
+        return Err(Code::Failed);
+    }
+    Ok(json!({"next_period":end}))
+}
+
+#[cfg(test)]
+#[test]
+fn totp_wait_exposes_only_the_boundary_once() {
+    assert_eq!(
+        totp_result("111111", 60, Some(40), 25, 25, false),
+        Ok(json!({"next_period":60}))
+    );
+    assert_eq!(
+        totp_result("111111", 60, Some(40), 25, 25, true),
+        Err(Code::Failed)
+    );
+    assert_eq!(
+        totp_result("222222", 60, Some(40), 60, 61, true),
+        Ok(json!({"code":"222222","period":60,"remaining_seconds":59,"expires_at_unix":120}))
+    );
+    assert_eq!(
+        totp_result("111111", 60, None, 59, 60, false),
+        Ok(json!({"next_period":60}))
+    );
 }
