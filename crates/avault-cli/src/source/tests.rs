@@ -283,8 +283,8 @@ fn source_five_minute_sleep_version_invalidation_and_no_sliding_idle() {
     assert_eq!(denied["code"], "limit");
     assert_eq!(denied["retry_after_secs"], 9);
     assert_eq!(denied["statuses"], json!([403, 429]));
-    assert_eq!(denied["requests"], 8);
-    assert_eq!(count(root, "version"), 2);
+    assert_eq!(denied["requests"], 4);
+    assert_eq!(count(root, "version"), 1);
     fs::write(root.join("mode"), "").unwrap();
     fs::write(root.join("version"), "2").unwrap();
     assert_eq!(rpc(&agent, a.clone())["requests"], 2);
@@ -560,10 +560,11 @@ fn source_slow_second_account_requires_rechecking_the_first_before_delivery() {
         wait_for(|| count(root, "paused") == 1);
         secs.store(300, Ordering::SeqCst);
         fs::write(root.join("resume"), "").unwrap();
-        let denied = task.join().unwrap();
-        assert_eq!(denied["code"], "unreachable");
-        assert_eq!(denied["requests_by_source"], json!({(ID):0,(SECOND_ID):9}));
-        assert!(denied.get("result").is_none());
+        let reply = task.join().unwrap();
+        assert_eq!(reply["result"]["exit_code"], 0);
+        assert_eq!(reply["requests_by_source"], json!({(ID):1,(SECOND_ID):9}));
+        assert_eq!(count(root, "version"), 1);
+        assert_eq!(count(root, "read"), 2);
     });
 }
 
@@ -610,15 +611,24 @@ fn source_sleep_during_read_does_not_rebase_the_proof() {
     let secs = Arc::new(AtomicU64::new(0));
     let agent = fake(root, secs.clone());
     let env = env();
+    assert_eq!(rpc(&agent, run(&env, "other"))["requests"], 9);
+    secs.store(299, Ordering::SeqCst);
     fs::write(root.join("mode"), "pause:read").unwrap();
     thread::scope(|scope| {
         let task = scope.spawn(|| rpc(&agent, run(&env, "password")));
         wait_for(|| count(root, "paused") == 1);
         secs.store(300, Ordering::SeqCst);
+        fs::write(root.join("version"), "2").unwrap();
         fs::write(root.join("resume"), "").unwrap();
-        assert_eq!(task.join().unwrap()["code"], "unreachable");
+        let reply = task.join().unwrap();
+        assert_eq!(reply["result"]["exit_code"], 0);
+        assert_eq!(reply["requests"], 3); // expired read, version, new read
+        assert_eq!(count(root, "version"), 1);
+        assert_eq!(count(root, "read"), 3);
         let info = rpc(&agent, status(&env, false));
-        assert_eq!(info["result"]["vaults"][0]["held_values"], 0);
+        let vault = &info["result"]["vaults"][0];
+        assert_eq!(vault["content_version"], 2);
+        assert_eq!(vault["held_values"], 1);
     });
 }
 
@@ -700,6 +710,149 @@ fn source_single_flight_and_forget() {
         rpc(&agent, status(&env, false))["result"]["vaults"][0]["held_values"],
         0
     );
+}
+
+fn wait_for_queue(agent: &AgentShared, n: usize) {
+    wait_for(|| {
+        agent
+            .sources
+            .registry()
+            .unwrap()
+            .slots
+            .get(ID)
+            .is_some_and(|s| s.waiters() == n)
+    });
+}
+
+#[test]
+fn source_six_callers_share_one_silent_open_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut agent = fake(root, Arc::default());
+    agent.sources.launcher.timeout = Some(Duration::from_secs(2));
+    let env = env();
+    fs::write(root.join("mode"), "hang:open").unwrap();
+    thread::scope(|scope| {
+        let first = scope.spawn(|| rpc(&agent, run(&env, "password")));
+        wait_for(|| count(root, "open") == 1);
+        let waiting: Vec<_> = (0..5)
+            .map(|_| scope.spawn(|| rpc(&agent, run(&env, "password"))))
+            .collect();
+        wait_for_queue(&agent, 5);
+        let reply = first.join().unwrap();
+        assert_eq!(reply["code"], "unreachable");
+        assert_eq!(reply["requests"], 1);
+        for waiter in waiting {
+            let reply = waiter.join().unwrap();
+            assert_eq!(reply["code"], "unreachable");
+            assert_eq!(reply["requests_by_source"], json!({(ID):0}));
+        }
+    });
+    assert_eq!(count(root, "open"), 1);
+}
+
+#[test]
+fn source_waiters_share_account_errors_not_the_charge_or_a_negative_cache() {
+    for (mode, code, elapsed, opens) in [
+        ("open:limit", "limit", 0, 1),
+        ("open:token_refused", "revoked", 0, 1),
+        ("open:unreachable", "unreachable", 0, 2),
+        ("open:unreachable", "unreachable", 20, 1),
+        ("exit:open", "failed", 0, 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let secs = Arc::new(AtomicU64::new(0));
+        let agent = fake(root, secs.clone());
+        let env = env();
+        fs::write(root.join("mode"), "pause:open").unwrap();
+        thread::scope(|scope| {
+            let first = scope.spawn(|| rpc(&agent, run(&env, "password")));
+            wait_for(|| count(root, "paused") == 1);
+            let waiter = scope.spawn(|| rpc(&agent, run(&env, "other")));
+            wait_for_queue(&agent, 1);
+            secs.store(elapsed, Ordering::SeqCst);
+            fs::write(root.join("mode"), mode).unwrap();
+            fs::write(root.join("resume"), "").unwrap();
+            let first = first.join().unwrap();
+            let waiter = waiter.join().unwrap();
+            assert_eq!(count(root, "open"), opens, "{mode}");
+            assert_eq!(first["code"], code);
+            assert_eq!(waiter["code"], code);
+            assert_eq!(waiter["error"], code);
+            assert_eq!(waiter["requests"], 0);
+            assert_eq!(waiter["statuses"], first["statuses"]);
+            if code == "limit" {
+                assert_eq!(first["requests"], 4);
+                assert_eq!(waiter["statuses"], json!([403, 429]));
+                assert_eq!(waiter["retry_after_secs"], 9);
+            }
+        });
+        fs::write(root.join("mode"), "").unwrap();
+        assert_eq!(rpc(&agent, run(&env, "password"))["result"]["exit_code"], 0);
+    }
+}
+
+#[test]
+fn source_waiter_for_another_entry_does_not_inherit_not_found_or_named_errors() {
+    for code in ["not_found", "wrong_kind", "vault_gone"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let agent = fake(root, Arc::default());
+        let env = env();
+        let mut bad = run(&env, "password");
+        let mut good = bad.clone();
+        match code {
+            "not_found" => bad["secrets"][0]["item_id"] = json!("c".repeat(26)),
+            "wrong_kind" => bad["secrets"][0]["field_id"] = json!("otp"),
+            _ => good["secrets"][0]["vault_id"] = json!(OTHER),
+        }
+        fs::write(root.join("mode"), "pause:read").unwrap();
+        thread::scope(|scope| {
+            let first = scope.spawn(|| rpc(&agent, bad));
+            wait_for(|| count(root, "paused") == 1);
+            let waiter = scope.spawn(|| rpc(&agent, good));
+            wait_for_queue(&agent, 1);
+            if code == "vault_gone" {
+                fs::write(root.join("mode"), "gone").unwrap();
+            }
+            fs::write(root.join("resume"), "").unwrap();
+            assert_eq!(first.join().unwrap()["code"], code);
+            let reply = waiter.join().unwrap();
+            assert_eq!(reply["result"]["exit_code"], 0);
+            assert_eq!(reply["requests"], 1);
+        });
+        assert_eq!(count(root, "open"), 1);
+        assert_eq!(count(root, "read"), 2);
+    }
+}
+
+#[test]
+fn source_disconnected_waiter_leaves_before_the_active_read_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let agent = fake(root, Arc::default());
+    let env = env();
+    let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    fs::write(root.join("mode"), "pause:read").unwrap();
+    thread::scope(|scope| {
+        let first = scope.spawn(|| rpc(&agent, run(&env, "password")));
+        wait_for(|| count(root, "paused") == 1);
+        let waiter = scope.spawn(|| {
+            let frame = serde_json::to_vec(&run(&env, "other")).unwrap();
+            crate::handle_agent_frame(&frame, &agent, Some(&server))
+        });
+        wait_for_queue(&agent, 1);
+        drop(client);
+        wait_for(|| waiter.is_finished());
+        let reply: Value = serde_json::from_slice(&waiter.join().unwrap()).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["requests"], 0);
+        assert!(!first.is_finished());
+        fs::write(root.join("resume"), "").unwrap();
+        assert_eq!(first.join().unwrap()["result"]["exit_code"], 0);
+    });
+    assert_eq!(count(root, "read"), 1);
 }
 
 #[test]
@@ -819,6 +972,174 @@ fn source_timeout_does_not_block_standard_delivery_or_grants() {
         assert_eq!(err["code"], "unreachable");
         assert_eq!(err["requests"], 9);
     });
+}
+
+fn local_input() -> Value {
+    json!({"name":"LOCAL","envelope":avault_core::seal(&MASTER, "LOCAL", b"ok").unwrap()})
+}
+
+#[test]
+fn source_full_places_refuse_promptly_but_leave_standard_and_status_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let agent = fake(root, Arc::default());
+    let env = env();
+    fs::write(root.join("mode"), "pause:read").unwrap();
+    thread::scope(|scope| {
+        let work: Vec<_> = (0..16)
+            .map(|_| scope.spawn(|| rpc(&agent, run(&env, "password"))))
+            .collect();
+        wait_for(|| count(root, "paused") == 1);
+        wait_for_queue(&agent, 15);
+        let mut local = local_input();
+        local["env"] = json!("LOCAL");
+        let plain = rpc(
+            &agent,
+            json!({"type":"deliver.run","command":["/bin/sh","-c","test \"$LOCAL\" = ok"],"secrets":[local]}),
+        );
+        assert_eq!(plain["result"]["exit_code"], 0);
+        assert_eq!(rpc(&agent, status(&env, false))["ok"], true);
+        for request in [run(&env, "password"), status(&env, true)] {
+            let busy = rpc(&agent, request);
+            assert_eq!(busy["code"], "busy");
+            assert_eq!(busy["requests"], 0);
+        }
+        assert!(work.iter().all(|w| !w.is_finished()));
+        fs::write(root.join("mode"), "read:limit").unwrap();
+        fs::write(root.join("resume"), "").unwrap();
+        for w in work {
+            assert_eq!(w.join().unwrap()["code"], "limit");
+        }
+    });
+    assert_eq!(count(root, "read"), 1);
+}
+
+#[test]
+fn source_seventeen_running_children_leave_places_for_the_next_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let agent = fake(root, Arc::default());
+    let env = env();
+    let mut request = run(&env, "password");
+    request["command"] = json!(["/bin/sh", "-c",
+        "test \"$LOGIN\" = synthetic-field || exit 1; echo ready >> \"$1/ready\"; n=0; while test ! -f \"$1/stop\" && test \"$n\" -lt 100; do /bin/sleep 0.2; n=$((n+1)); done; test -f \"$1/stop\"", "sh", root]);
+    thread::scope(|scope| {
+        let mut work = Vec::new();
+        for n in 1..=17 {
+            work.push(scope.spawn(|| rpc(&agent, request.clone())));
+            wait_for(|| {
+                fs::read_to_string(root.join("ready"))
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+                    == n
+            });
+        }
+        let next = rpc(&agent, run(&env, "other"));
+        assert_eq!(next["result"]["exit_code"], 0);
+        assert_eq!(next["requests"], 1);
+        assert_eq!(agent.active_run_child_count(), 17);
+        fs::write(root.join("stop"), "").unwrap();
+        for w in work {
+            assert_eq!(w.join().unwrap()["result"]["exit_code"], 0);
+        }
+    });
+}
+
+#[test]
+fn source_cancelled_during_read_never_posts_writes_or_runs() {
+    for what in ["fetch", "inject", "run"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let agent = fake(root, Arc::default());
+        let env = env();
+        fs::write(root.join("mode"), "pause:read").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (file, mark) = (root.join("out"), root.join("ran"));
+        let secret = input(&env, "password");
+        let request = match what {
+            "fetch" => {
+                json!({"type":"deliver.fetch","auth":secret,"request":{"url":format!("http://{}/pay", listener.local_addr().unwrap()),"method":"POST","allowed_hosts":["127.0.0.1"]}})
+            }
+            "inject" => {
+                json!({"type":"deliver.inject","format":"json","path":file,"secrets":[secret]})
+            }
+            _ => {
+                let mut request = run(&env, "password");
+                request["command"] = json!(["/usr/bin/touch", mark]);
+                request
+            }
+        };
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                crate::handle_agent_frame(
+                    &serde_json::to_vec(&request).unwrap(),
+                    &agent,
+                    Some(&server),
+                )
+            });
+            wait_for(|| count(root, "paused") == 1);
+            drop(client);
+            wait_for(|| avault_store::unix_stream_peer_disconnected(&server));
+            fs::write(root.join("resume"), "").unwrap();
+            wait_for(|| {
+                assert!(
+                    matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+                task.is_finished()
+            });
+            let reply: Value = serde_json::from_slice(&task.join().unwrap()).unwrap();
+            assert_eq!(
+                reply["error"], "agent client disconnected before delivery",
+                "{what}"
+            );
+            assert_eq!(reply["code"], "delivery_failed");
+            assert_eq!(reply["requests"], 9);
+            assert!(!file.exists() && !mark.exists());
+        });
+    }
+}
+
+#[test]
+fn source_local_errors_keep_the_ordinary_text_including_a_missing_protected_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), Arc::default());
+    let env = env();
+    let mut mixed = run(&env, "password");
+    let mut protected = local_input();
+    protected["tier"] = json!("protected");
+    protected["env"] = json!("LOCAL");
+    mixed["secrets"].as_array_mut().unwrap().push(protected);
+    assert_eq!(rpc(&agent, mixed.clone())["error"], "grant_id is required");
+    mixed["grant_id"] = json!("gone");
+    assert!(
+        rpc(&agent, mixed)
+            == json!({"ok":false,"error":"grant is missing or expired","code":"delivery_failed","requests":9,"requests_by_source":{(ID):9}})
+    );
+
+    let fetch = |auth: Value, url: &str| {
+        rpc(
+            &agent,
+            json!({"type":"deliver.fetch","auth":auth,"request":{"url":url,"method":"GET","allowed_hosts":["127.0.0.1"]}}),
+        )
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = format!("http://{}/", listener.local_addr().unwrap());
+    drop(listener);
+    for (url, expected) in [
+        ("https://example.org/", "fetch host is not allowed"),
+        (refused.as_str(), "HTTP transport failed"),
+    ] {
+        let local = fetch(local_input(), url);
+        let source = fetch(input(&env, "password"), url);
+        assert!(local["error"].as_str().unwrap().contains(expected));
+        assert!(local.get("code").is_none());
+        assert_eq!(source["code"], "delivery_failed");
+        assert_eq!(source["error"], local["error"]);
+        assert!(source.get("statuses").is_none());
+    }
 }
 
 #[test]

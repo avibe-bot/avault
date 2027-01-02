@@ -390,8 +390,10 @@ the executable or digest. For each start avault hashes the opened sibling
 `avault-op-<first 12 hex>` against the complete build-time SHA-256. Linux
 executes that descriptor through `/proc/self/fd`; macOS copies those bytes into
 its own 0700 directory under the socket directory, rechecks the copy and
-removes differently named old copies. The helper alone needs the Mac JIT
-memory entitlement. Input closes on stop, forget, loss of all access or
+removes differently named old copies. On macOS the source and run helpers
+share one spawn lock, only across pipe creation and spawn: neither can inherit
+the other's pipes before close-on-exec is set. The source helper alone needs
+the Mac JIT memory entitlement. Input closes on stop, forget, loss of all access or
 helper expiry (one hour idle, twelve hours maximum age, including sleep).
 The helper’s own 65-minute idle and 12-hour-5-minute age limits use wall
 clock time and can slip if that clock is set back. The agent enforces its
@@ -1583,12 +1585,18 @@ envelope, the normal blind box and actual metadata):
   (including refusal of a stored token), `vault_gone`, `limit` (optional
   `retry_after_secs`), `not_found`, `too_large`, `too_many_vaults`, `failed`,
   `helper_unavailable`, `cannot_open` (including a different machine),
-  `wrong_kind` and the existing Keychain authorization code. Optional `statuses`
+  `wrong_kind`, `busy` and the existing Keychain authorization code. A source
+  error uses the code itself as `error`, never free text. Optional `statuses`
   carries the helper's last failing exchange's HTTP status numbers (up to
   eight), not SDK text. `token_refused` and `revoked` mean 1Password no longer
   accepts this access, **not** proof that the owner withdrew it. An unsupported
   SDK or a frozen account could have the same effect. End the helper and drop
   held values, never request deletion of the envelope or the entry list.
+- An ordinary delivery error on a request with source inputs keeps its normal
+  `error` text and uses `code:"delivery_failed"` unless it already has a code.
+  For example, a supplied grant that has expired gets `grant is missing or expired`;
+  omitting the required grant gets `grant_id is required`. No provider diagnostics
+  accompany these errors. Frames without sources are unchanged.
 
 On `deliver.run`/`deliver.inject` replace any `secrets` element, on
 `deliver.fetch` its `auth`, or on `totp` the equivalent top-level fields, with:
@@ -1613,10 +1621,26 @@ source delivery fails `agent_required` (stderr, exit 70); no fallback.
 `grant_id` is required if any input is Protected; when supplied it must be live. Resolve sources **before**
 taking a grant snapshot or local delivery keys. A separate per-source flight
 coalesces misses without holding state, grant or master locks over network I/O.
+Waiters share that flight's account-wide failure (including limits, revocation,
+transport failures and helper loss), not another item's error or the loss of
+just one vault. Only the worker counts the HTTP attempts. A later use may ask
+again. At most 16 of the 64 connections can be asking or waiting for sources;
+excess work gets `busy` immediately. Local status and forget need no source
+place. Release the place before running a command, doing a fetch or writing
+a file. Check the peer while waiting, before asking, and at handover on all
+three paths. Disconnection before handover cancels delivery; an action already
+handed off cannot be recalled.
+
 Hold each value sealed under its own random key in a dedicated locked page.
 Use only under a proof younger than 300 seconds from the time **asked** on
 `BootInstant`, including sleep. Recheck at handover. Prove on demand when
-stale, one retry on transient failure, never in the background. A fresh
+stale, never in the background. Retry a transient `unreachable` proof once,
+not a limit or a pipe timeout. The helper also reports its deadlines as
+`unreachable`, so do not retry after 20 seconds (its shortest deadline).
+If a proof expires during a read, discard that reply, reprove and read again
+once. If an earlier account's proof expires while gathering others, make one
+more pass over the same slots before taking local keys. Handover still fails
+closed without network I/O. A fresh
 `open` or one `version` proves all bound vaults at one instant. A `list`
 proves just its named vault. Supply the proven number on `read` and `item`
 only while fresh. A matching `proof:false` echo **never renews the time**.
@@ -1750,8 +1774,9 @@ or:
 { "ok": false, "error": "what failed, never secret bytes" }
 ```
 
-An error frame may also carry a stable `code` that callers act on; the only
-non-source code is `keychain_authorization_required` (Keychain authorization below).
+An error frame may also carry a stable `code` that callers act on. Outside
+requests with source inputs and source verbs, the only code is
+`keychain_authorization_required` (Keychain authorization below).
 
 `pubkey` publishes the agent's fresh in-memory receiver keypair:
 

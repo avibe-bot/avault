@@ -20,6 +20,9 @@ type Result<T> = std::result::Result<T, Code>;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Code {
     Unreachable,
+    #[serde(rename = "unreachable")]
+    Deadline,
+    Busy,
     TokenRefused,
     Revoked,
     Limit,
@@ -63,7 +66,8 @@ impl std::fmt::Display for Code {
 impl std::error::Error for Code {}
 
 #[derive(Default)]
-pub(crate) struct Usage {
+pub(crate) struct Usage<'a> {
+    peer: Option<&'a std::os::unix::net::UnixStream>,
     requests_by_source: BTreeMap<String, u64>,
     restarted: bool,
     retry_after_secs: Option<u64>,
@@ -71,13 +75,24 @@ pub(crate) struct Usage {
     pub active: bool,
     pub source_verb: bool,
 }
-impl Usage {
+impl<'a> Usage<'a> {
+    fn check_peer(&self) -> Result<()> {
+        if self
+            .peer
+            .is_some_and(avault_store::unix_stream_peer_disconnected)
+        {
+            return Err(Code::Failed);
+        }
+        Ok(())
+    }
+
     // One budget across the entire use, including nested proof lookups,
     // account groups and any retry for a TOTP window crossing.
     fn with_restart<T>(&mut self, mut op: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
         match op(self) {
             Err(Code::PipeEnded) if !self.restarted => {
                 self.restarted = true;
+                self.check_peer()?;
                 op(self)
             }
             result => result,
@@ -97,7 +112,7 @@ impl Usage {
 
     // Recognize source frames even on validation failure. The system credential
     // path has already been routed separately. Never copy secret-bearing fields.
-    pub fn classify(frame: &[u8]) -> Self {
+    pub fn classify(frame: &[u8], peer: Option<&'a std::os::unix::net::UnixStream>) -> Self {
         #[derive(Deserialize, Default)]
         struct Tag {
             tier: Option<String>,
@@ -111,7 +126,10 @@ impl Usage {
             secrets: Vec<Tag>,
         }
         let Ok(k) = serde_json::from_slice::<Kind>(frame) else {
-            return Self::default();
+            return Self {
+                peer,
+                ..Self::default()
+            };
         };
         let source_verb = k.r#type.starts_with("source.");
         let active = source_verb
@@ -125,6 +143,7 @@ impl Usage {
                 _ => false,
             };
         Self {
+            peer,
             active,
             source_verb,
             ..Self::default()
@@ -137,14 +156,16 @@ impl Usage {
         let requests = self.requests();
         let mut response = match result {
             Ok(v) => v,
+            // Source boundaries return only Code, including through anyhow
+            // context. Preserve ordinary delivery errors (notably expired
+            // grants) without attaching any provider diagnostics to them.
+            Err(e) if !self.source_verb && !e.is::<Code>() => {
+                let mut local = crate::agent_error_response(&e);
+                local.code.get_or_insert("delivery_failed");
+                serde_json::to_value(local)?
+            }
             Err(e) => {
-                let code = e.downcast_ref::<Code>().copied().unwrap_or_else(|| {
-                    if avault_store::is_keychain_authorization_required(&e) {
-                        Code::KeychainAuthorizationRequired
-                    } else {
-                        Code::Failed
-                    }
-                });
+                let code = e.downcast_ref::<Code>().copied().unwrap_or(Code::Failed);
                 let mut v = json!({"ok":false,"error":code,"code":code});
                 if !self.statuses.is_empty() {
                     v["statuses"] = json!(self.statuses);
@@ -213,6 +234,10 @@ pub(crate) fn dispatch(
         | Verb::Item { envelope, .. }
         | Verb::Status { envelope, .. } => envelope.source(),
     });
+    let _permit = match &verb {
+        Verb::Forget { .. } | Verb::Status { probe: false, .. } => None,
+        _ => Some(cache.admit(usage)?),
+    };
     let result = match verb {
         Verb::Connect {
             source_id,
@@ -231,7 +256,9 @@ pub(crate) fn dispatch(
             if probe {
                 // Even when no vault remains the caller needs a row for each
                 // bound id. Other failures cannot establish who is missing.
-                match Flight::begin(cache, &agent.master, &slot)?.version(usage) {
+                match Flight::begin(cache, &agent.master, &slot, usage)
+                    .and_then(|mut flight| flight.version(usage))
+                {
                     Ok(()) | Err(Code::VaultGone) => {}
                     Err(err) => return Err(err.into()),
                 }
@@ -248,7 +275,7 @@ pub(crate) fn dispatch(
                 return Err(Code::Failed.into());
             }
             let slot = cache.slot(&agent.master, &envelope)?;
-            let mut flight = Flight::begin(cache, &agent.master, &slot)?;
+            let mut flight = Flight::begin(cache, &agent.master, &slot, usage)?;
             let (frame, _) = flight.with_proof(usage, &vault_id, |proven| Request::Item {
                 vault: &vault_id,
                 item: &item_id,
@@ -266,7 +293,7 @@ pub(crate) fn dispatch(
         Verb::List { envelope, vault_id } => {
             require_bound(&envelope, &vault_id)?;
             let slot = cache.slot(&agent.master, &envelope)?;
-            let mut flight = Flight::begin(cache, &agent.master, &slot)?;
+            let mut flight = Flight::begin(cache, &agent.master, &slot, usage)?;
             let (frame, asked) = flight.list(usage, &vault_id)?;
             let mut list: wire::List = wire::parse(&frame)?;
             if !list.proof {
@@ -406,9 +433,10 @@ pub(crate) fn totp(
         return Err(Code::Failed);
     }
     let cache = &agent.sources;
+    let _permit = cache.admit(usage)?;
     let slot = cache.slot(&agent.master, env)?;
     for attempt in 0..2 {
-        let mut flight = Flight::begin(cache, &agent.master, &slot)?;
+        let mut flight = Flight::begin(cache, &agent.master, &slot, usage)?;
         let fields = [field];
         let (frame, before) = flight.with_proof(usage, vault, |proven| Request::Read {
             vault,

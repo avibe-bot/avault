@@ -189,7 +189,7 @@ fn start(mut cmd: Command) -> io::Result<Child> {
     assert!(cmd.get_envs().all(|(name, _)| PROXIES
         .iter()
         .any(|allowed| name == std::ffi::OsStr::new(allowed))));
-    cmd.spawn()
+    crate::spawn_resident_child(&mut cmd)
 }
 
 struct Job {
@@ -246,14 +246,14 @@ impl Process {
                 })
             {
                 self.stop.kill();
-                return Err(Code::Unreachable);
+                return Err(Code::Deadline);
             }
             match rx.recv_timeout(left.min(Duration::from_millis(200))) {
                 Ok(result) if BootInstant::now().duration_since(start) < timeout => return result,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 _ => {
                     self.stop.kill();
-                    return Err(Code::Unreachable);
+                    return Err(Code::Deadline);
                 }
             }
         }

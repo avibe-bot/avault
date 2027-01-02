@@ -40,12 +40,12 @@ impl Delivery {
                         .entry(id)
                         .or_insert_with(|| (source_envelope.as_ref(), BTreeSet::new()));
                     if *env != source_envelope.as_ref() {
-                        bail!("conflicting source inputs");
+                        return Err(source::Code::Failed.into());
                     }
                     if !avault_core::external_source::valid_provider_id(item_id)
                         || !source::valid_field(field_id)
                     {
-                        bail!("invalid source reference");
+                        return Err(source::Code::Failed.into());
                     }
                     refs.insert((vault_id.clone(), item_id.clone(), field_id.clone()));
                 }
@@ -63,7 +63,7 @@ impl Delivery {
             let batch = agent.sources.batch(&agent.master, usage, env, &keys)?;
             batches.insert(id.to_owned(), batch);
         }
-        source::Batch::check_all(&agent.sources, &batches)?;
+        source::Batch::prepare_all(&agent.sources, &agent.master, usage, &mut batches)?;
         Ok(Self {
             grant,
             standard,
@@ -98,8 +98,15 @@ impl Delivery {
         }
     }
 
-    pub(super) fn hand_over(self, agent: &AgentShared) -> anyhow::Result<()> {
+    pub(super) fn hand_over(
+        self,
+        agent: &AgentShared,
+        peer: Option<&UnixStream>,
+    ) -> anyhow::Result<()> {
         source::Batch::check_all(&agent.sources, &self.batches)?;
+        if peer.is_some_and(avault_store::unix_stream_peer_disconnected) {
+            bail!("agent client disconnected before delivery");
+        }
         Ok(())
     }
 }
@@ -142,7 +149,7 @@ impl Keys<'_> {
             } => Ok(self
                 .batches
                 .get(source_envelope.source())
-                .context("missing source")?
+                .ok_or(source::Code::Failed)?
                 .get(vault_id, item_id, field_id)?),
         }
     }

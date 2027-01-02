@@ -244,6 +244,7 @@ impl Client {
         if frame.len() > MAX_REQUEST {
             return Err(Code::TooLarge);
         }
+        usage.check_peer()?;
         usage.retry_after_secs = None;
         usage.statuses.clear();
         // Charge one unknown request if no usable count comes back (including timeout).

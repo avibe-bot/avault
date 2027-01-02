@@ -2300,6 +2300,18 @@ fn agent_run_helper_cmd(args: &[OsString], input: &mut impl Read) -> anyhow::Res
     Err(err).context("failed to exec child command")
 }
 
+// macOS has no pipe2: another resident spawn must not slip between
+// creating a helper pipe and marking both ends close-on-exec. Never
+// hold this lock for the pipe exchange or the lifetime of the child.
+#[cfg(unix)]
+fn spawn_resident_child(command: &mut Command) -> io::Result<std::process::Child> {
+    #[cfg(target_os = "macos")]
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(target_os = "macos")]
+    let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn()
+}
+
 #[cfg(unix)]
 fn spawn_agent_run_helper(
     command: &[OsString],
@@ -2328,7 +2340,8 @@ fn spawn_agent_run_helper(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .process_group(0);
-    let mut child = helper.spawn().context("failed to spawn agent run helper")?;
+    let mut child =
+        spawn_resident_child(&mut helper).context("failed to spawn agent run helper")?;
     let write_result = match child.stdin.as_mut() {
         Some(stdin) => write_agent_run_helper_frame(stdin, &opened),
         None => Err(anyhow!("failed to open agent run helper stdin")),
@@ -5137,7 +5150,7 @@ fn handle_agent_frame(
     let response = system::agent::dispatch(frame, agent).and_then(|system| match system {
         Some(bytes) => Ok(bytes),
         None => {
-            let mut usage = source::Usage::classify(frame);
+            let mut usage = source::Usage::classify(frame, peer_stream);
             let result = if usage.source_verb {
                 source::dispatch(frame, agent, &mut usage)
             } else {
@@ -5161,8 +5174,13 @@ fn handle_agent_frame_inner(
     peer_stream: Option<&UnixStream>,
     usage: &mut source::Usage,
 ) -> anyhow::Result<serde_json::Value> {
-    let request: AgentRequest =
-        serde_json::from_slice(frame).map_err(|_| anyhow!("agent frame JSON is invalid"))?;
+    let request: AgentRequest = serde_json::from_slice(frame).map_err(|_| {
+        if usage.active {
+            source::Code::Failed.into()
+        } else {
+            anyhow!("agent frame JSON is invalid")
+        }
+    })?;
     match request {
         AgentRequest::Pubkey => agent_ok(PubkeyOutput {
             public_key: agent.keypair.public_key_b64(),
@@ -5304,7 +5322,7 @@ fn handle_agent_frame_inner(
                 Delivery::prepare(agent, usage, grant_id, secrets.iter().map(|s| &s.material))?;
             let entries = delivery.open(agent, |keys| open_env_secrets_for_agent(secrets, keys))?;
             let opened = materialize_opened_entries(entries)?;
-            delivery.hand_over(agent)?;
+            delivery.hand_over(agent, peer_stream)?;
             let command: Vec<OsString> = command.into_iter().map(OsString::from).collect();
             let exit_code =
                 run_agent_child_with_opened_env(&command, opened, true, agent, peer_stream)?;
@@ -5323,7 +5341,7 @@ fn handle_agent_frame_inner(
                 keys.value(&auth.name, &auth.material)
                     .context("open failed")
             })?;
-            delivery.hand_over(agent)?;
+            delivery.hand_over(agent, peer_stream)?;
             let output = execute_fetch_request(request, &mut secret, is_loopback)
                 .context("fetch request failed")?;
             secret.zeroize();
@@ -5351,7 +5369,7 @@ fn handle_agent_frame_inner(
                 rendered.zeroize();
                 bail!("agent is shutting down");
             };
-            delivery.hand_over(agent)?;
+            delivery.hand_over(agent, peer_stream)?;
             avault_store::atomic_write_secret_file(&path, rendered.as_slice())
                 .context("failed to write inject file")?;
             drop(_commit_guard);

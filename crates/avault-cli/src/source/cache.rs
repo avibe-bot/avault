@@ -11,7 +11,7 @@ use avault_store::BootInstant;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -53,10 +53,18 @@ impl Held {
     }
 }
 
+// Only the waiters attached to this particular flight see its final
+// account-wide failure. No negative cache and no duplicated HTTP charges.
+struct Failure {
+    code: Code,
+    statuses: Vec<u16>,
+    retry_after_secs: Option<u64>,
+}
+
 #[derive(Default)]
 struct State {
     closed: bool,
-    busy: bool,
+    flight: Option<Arc<OnceLock<Option<Failure>>>>,
     client: Option<Client>,
     stop: Option<Stop>,
     proofs: HashMap<String, (Option<u64>, BootInstant)>,
@@ -118,6 +126,14 @@ impl Slot {
             return Err(Code::Failed);
         }
         Ok(state)
+    }
+    #[cfg(test)]
+    pub fn waiters(&self) -> usize {
+        self.lock()
+            .unwrap()
+            .flight
+            .as_ref()
+            .map_or(0, |f| Arc::strong_count(f) - 1)
     }
     pub fn close(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -187,6 +203,7 @@ pub(crate) struct Cache {
     pub(super) launcher: Launcher,
     pub(super) clock: AgentClock,
     registry: Mutex<Registry>,
+    places: Arc<crate::AgentAdmission>,
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -194,10 +211,15 @@ impl Default for Cache {
             launcher: Launcher::default(),
             clock: Box::new(BootInstant::now),
             registry: Mutex::default(),
+            places: crate::AgentAdmission::new(16),
         }
     }
 }
 impl Cache {
+    pub(super) fn admit(&self, usage: &Usage) -> Result<crate::AgentPermit> {
+        usage.check_peer()?;
+        self.places.try_admit().ok_or(Code::Busy)
+    }
     pub fn set_runtime(&mut self, dir: &std::path::Path) {
         self.launcher.runtime = dir.to_path_buf();
     }
@@ -274,11 +296,14 @@ pub(super) struct Flight<'a> {
     master: &'a AgentMasterCache,
     slot: &'a Slot,
     client: Option<Client>,
+    failure: Option<Failure>,
 }
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
         let mut s = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.busy = false;
+        if let Some(done) = s.flight.take() {
+            let _ = done.set(self.failure.take());
+        }
         s.stop = None;
         if !s.closed {
             s.client = self.client.take();
@@ -288,16 +313,35 @@ impl Drop for Flight<'_> {
     }
 }
 impl<'a> Flight<'a> {
-    pub fn begin(cache: &'a Cache, master: &'a AgentMasterCache, slot: &'a Slot) -> Result<Self> {
-        let mut s = slot
-            .ready
-            .wait_while(slot.lock()?, |s| s.busy && !s.closed)
-            .map_err(|_| Code::Failed)?;
-        if s.closed {
-            return Err(Code::Failed);
+    pub fn begin(
+        cache: &'a Cache,
+        master: &'a AgentMasterCache,
+        slot: &'a Slot,
+        usage: &mut Usage,
+    ) -> Result<Self> {
+        let mut s = slot.lock()?;
+        while let Some(done) = s.flight.clone() {
+            // A later arrival can own the slot before we wake. Keep the
+            // original completion even then; never infer it from last_code.
+            while done.get().is_none() && !s.closed {
+                usage.check_peer()?;
+                (s, _) = slot
+                    .ready
+                    .wait_timeout(s, Duration::from_millis(200))
+                    .map_err(|_| Code::Failed)?;
+            }
+            if s.closed {
+                return Err(Code::Failed);
+            }
+            if let Some(Some(failed)) = done.get() {
+                usage.statuses.clone_from(&failed.statuses);
+                usage.retry_after_secs = failed.retry_after_secs;
+                return Err(failed.code);
+            }
         }
+        usage.check_peer()?;
         s.expire((cache.clock)());
-        s.busy = true;
+        s.flight = Some(Arc::default());
         let client = s.client.take();
         s.stop = client.as_ref().map(|c| c.process.stop.clone());
         Ok(Self {
@@ -305,6 +349,7 @@ impl<'a> Flight<'a> {
             master,
             slot,
             client,
+            failure: None,
         })
     }
     // A new client's open proves the entire set already. A subsequent
@@ -315,10 +360,23 @@ impl<'a> Flight<'a> {
             return Ok(false);
         }
         self.client = None;
+        self.failure = None;
+        usage.check_peer()?;
         let env = &self.slot.envelope;
         let token = token(self.master, env)?;
         let started = (self.cache.clock)();
-        let mut client = Client::new(self.cache.launcher.launch()?, env.source(), started);
+        let process = match self.cache.launcher.launch() {
+            Ok(process) => process,
+            Err(code) => {
+                self.failure = Some(Failure {
+                    code,
+                    statuses: Vec::new(),
+                    retry_after_secs: None,
+                });
+                return Err(code);
+            }
+        };
+        let mut client = Client::new(process, env.source(), started);
         self.slot.lock()?.stop = Some(client.process.stop.clone());
         let asked = (self.cache.clock)();
         client.used = asked;
@@ -330,7 +388,7 @@ impl<'a> Flight<'a> {
             }
         });
         drop(token);
-        let opened = self.record(reply, None, asked)?;
+        let opened = self.record(reply, None, asked, usage)?;
         self.slot.observe_all(&opened.vaults, asked)?;
         self.client = Some(client);
         self.check_age(asked)?;
@@ -347,9 +405,29 @@ impl<'a> Flight<'a> {
         result: Result<T>,
         named: Option<&str>,
         asked: BootInstant,
+        usage: &Usage,
     ) -> Result<T> {
         let mut s = self.slot.lock()?;
         s.last = result.as_ref().err().copied();
+        self.failure = s
+            .last
+            .filter(|e| {
+                e.fatal()
+                    || matches!(
+                        e,
+                        Code::Unreachable
+                            | Code::Deadline
+                            | Code::Limit
+                            | Code::PipeEnded
+                            | Code::Truncated
+                    )
+                    || (*e == Code::VaultGone && named.is_none())
+            })
+            .map(|code| Failure {
+                code,
+                statuses: usage.statuses.clone(),
+                retry_after_secs: usage.retry_after_secs,
+            });
         if let Err(e) = result {
             if e == Code::VaultGone {
                 if let Some(vault) = named {
@@ -367,7 +445,11 @@ impl<'a> Flight<'a> {
                 self.client = None;
             } else if matches!(
                 e,
-                Code::Failed | Code::Unreachable | Code::PipeEnded | Code::Truncated
+                Code::Failed
+                    | Code::Unreachable
+                    | Code::Deadline
+                    | Code::PipeEnded
+                    | Code::Truncated
             ) {
                 self.client = None;
             }
@@ -388,7 +470,7 @@ impl<'a> Flight<'a> {
         }
         client.used = asked;
         let result = client.send(usage, request);
-        self.record(result, named, asked)
+        self.record(result, named, asked, usage)
     }
     pub fn list(&mut self, usage: &mut Usage, vault: &str) -> Result<(Frame, BootInstant)> {
         usage.with_restart(|usage| {
@@ -412,7 +494,7 @@ impl<'a> Flight<'a> {
             return Err(Code::Failed);
         }
         let valid = wire::validate_vaults(&v.vaults, Some(self.slot.envelope.vaults()));
-        self.record(valid, None, asked)?;
+        self.record(valid, None, asked, usage)?;
         self.slot.observe_all(&v.vaults, asked)?;
         self.check_age(asked)
     }
@@ -459,9 +541,19 @@ impl<'a> Flight<'a> {
                 self.version(usage)?;
                 continue;
             }
-            self.slot
-                .check_fresh(self.cache, vault, evidence.content_version)?;
-            return Ok((frame, wall));
+            match self
+                .slot
+                .check_fresh(self.cache, vault, evidence.content_version)
+            {
+                Ok(()) => return Ok((frame, wall)),
+                Err(Code::Unreachable) if attempt == 0 => {
+                    // The proof expired during the read. Discard even an
+                    // unchanged echo and ask afresh before reading again.
+                    drop(frame);
+                    self.version(usage)?;
+                }
+                Err(e) => return Err(e),
+            }
         }
         Err(Code::Failed)
     }
@@ -477,8 +569,14 @@ impl<'a> Flight<'a> {
             ids.iter().any(|v| s.fresh(v, now).is_none())
         };
         if stale {
+            let start = (self.cache.clock)();
             if let Err(e) = self.version(usage) {
-                if e.fatal() || matches!(e, Code::VaultGone | Code::PipeEnded | Code::Truncated) {
+                // Go also reports its own deadline as unreachable. Do not
+                // retry once even its shortest (HTTP) deadline could have
+                // passed. Rust pipe deadlines are always terminal.
+                if e != Code::Unreachable
+                    || (self.cache.clock)().duration_since(start) >= Duration::from_secs(20)
+                {
                     return Err(e);
                 }
                 self.version(usage)?;
@@ -557,24 +655,52 @@ impl Batch {
         s.held.get(&key).ok_or(Code::Unreachable)?.open()
     }
 
+    // A slow later account can outlive an earlier proof. Take one more
+    // pass over the original slots (never recreate one across forget),
+    // before opening any local material. Handover itself cannot retry.
+    pub fn prepare_all(
+        cache: &Cache,
+        master: &AgentMasterCache,
+        usage: &mut Usage,
+        batches: &mut BTreeMap<String, Self>,
+    ) -> Result<()> {
+        if Self::fresh_all(cache, batches)? {
+            return Ok(());
+        }
+        let _permit = cache.admit(usage)?;
+        for batch in batches.values_mut() {
+            let keys = batch.keys.iter().cloned().collect::<Vec<_>>();
+            *batch = cache.fill_slot(master, usage, &batch.slot, &keys)?;
+        }
+        Self::check_all(cache, batches)
+    }
+
+    pub fn check_all(cache: &Cache, batches: &BTreeMap<String, Self>) -> Result<()> {
+        Self::fresh_all(cache, batches)?
+            .then_some(())
+            .ok_or(Code::Unreachable)
+    }
+
     // Acquire in source-id order only, and read the clock once *after* the
     // last lock. No store, grant, network, or registry lock is held here.
-    pub fn check_all(cache: &Cache, batches: &BTreeMap<String, Self>) -> Result<()> {
+    fn fresh_all(cache: &Cache, batches: &BTreeMap<String, Self>) -> Result<bool> {
         let states = batches
             .values()
             .map(|b| b.slot.lock())
             .collect::<Result<Vec<_>>>()?;
         let now = (cache.clock)();
+        let mut fresh = true;
         for (batch, s) in batches.values().zip(states.iter()) {
-            if batch
-                .versions
-                .iter()
-                .any(|(id, v)| s.fresh(id, now) != Some(Some(*v)))
-            {
-                return Err(Code::Unreachable);
+            for (id, v) in &batch.versions {
+                // Never treat concurrent invalidation or revocation as
+                // simple expiry: only an unchanged proof can be refreshed.
+                if s.proofs.get(id).and_then(|p| p.0) != Some(*v) {
+                    return Err(Code::Unreachable);
+                }
+                fresh &= s.fresh(id, now).is_some();
             }
         }
-        Ok(())
+        Ok(fresh)
     }
 }
 impl Cache {
@@ -611,12 +737,23 @@ impl Cache {
         env: &SourceEnvelope,
         keys: &[Key],
     ) -> Result<Batch> {
+        let _permit = self.admit(usage)?;
         let slot = self.slot(master, env)?;
-        if let Some(hit) = self.snapshot(&slot, keys)? {
+        self.fill_slot(master, usage, &slot, keys)
+    }
+
+    fn fill_slot(
+        &self,
+        master: &AgentMasterCache,
+        usage: &mut Usage,
+        slot: &Arc<Slot>,
+        keys: &[Key],
+    ) -> Result<Batch> {
+        if let Some(hit) = self.snapshot(slot, keys)? {
             return Ok(hit);
         }
-        let mut flight = Flight::begin(self, master, &slot)?;
+        let mut flight = Flight::begin(self, master, slot, usage)?;
         flight.fill(usage, keys)?;
-        self.snapshot(&slot, keys)?.ok_or(Code::Unreachable)
+        self.snapshot(slot, keys)?.ok_or(Code::Unreachable)
     }
 }
