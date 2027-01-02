@@ -25,6 +25,12 @@ def answer(req):
     trace(op)
     mode = (root/'mode').read_text()
     version = int((root/'version').read_text())
+    if mode == 'pause:'+op:
+        trace('paused')
+        for _ in range(600):
+            if (root/'resume').exists():
+                break
+            time.sleep(0.01)
     if mode == 'hang:'+op:
         time.sleep(60)
     if mode.startswith(op+':'):

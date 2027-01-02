@@ -47,13 +47,12 @@ impl Delivery {
                 }
             }
         }
-        let grant = if protected {
-            Some(grant_key_from_id(
-                grant_id.context("grant_id is required")?,
-            )?)
-        } else {
-            None
-        };
+        // Omission is now valid without Protected material. An explicit
+        // binding still fails closed, including on a Standard-only request.
+        let grant = grant_id.map(grant_key_from_id).transpose()?;
+        if protected && grant.is_none() {
+            bail!("grant_id is required");
+        }
         let batch = if let Some(env) = envelope {
             Some(agent.sources.batch(
                 &agent.master,

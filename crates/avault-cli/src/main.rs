@@ -1168,6 +1168,8 @@ enum Material {
         tier: SecretTier,
         envelope: Sealed,
     },
+    // Non-Unix one-shot builds parse this arm only to refuse it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Source {
         #[serde(rename = "tier")]
         _tier: SourceTier,
@@ -5390,14 +5392,18 @@ fn handle_agent_frame_inner(
             } = &material
             {
                 usage.active = true;
-                return agent_ok(source::totp(
+                let output = source::totp(
                     agent,
                     usage,
                     source_envelope,
                     item_id,
                     field_id,
                     min_ttl_secs,
-                )?);
+                )?;
+                if let Some(id) = grant_id {
+                    agent.state()?.get_live_grant(&grant_key_from_id(id)?)?;
+                }
+                return agent_ok(output);
             }
             let delivery = Delivery::prepare(agent, usage, grant_id, [&material])?;
             let spec = delivery.open(agent, |keys| {

@@ -200,6 +200,9 @@ impl Stop {
     fn child(&self) -> std::sync::MutexGuard<'_, Child> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+    pub fn same_child(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub fn close(&self) {
         self.1.get_or_init(BootInstant::now);
         self.child().stdin.take();

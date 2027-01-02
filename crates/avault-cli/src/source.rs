@@ -283,7 +283,14 @@ fn connect(
         Ok((slot, result))
     })();
     let mut r = cache.registry()?;
-    if r.epoch != epoch {
+    // Once registered, the pending child itself identifies this attempt.
+    // Forget of a different id cannot strand it; forget of this id may
+    // already have allowed a replacement which this worker must not remove.
+    if !r
+        .connecting
+        .get(&id)
+        .is_some_and(|stop| stop.same_child(&client.process.stop))
+    {
         return Err(Code::Failed);
     }
     r.connecting.remove(&id);

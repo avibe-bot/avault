@@ -220,7 +220,7 @@ impl Cache {
         // this lock over a store load, or resurrect a slot across forget.
         drop(token(master, env)?);
         let mut r = self.registry()?;
-        if r.epoch != epoch {
+        if r.epoch != epoch || r.connecting.contains_key(env.source()) {
             return Err(Code::Failed);
         }
         let slot = r

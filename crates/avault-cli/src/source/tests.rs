@@ -158,6 +158,26 @@ fn source_connect_domain_choice_approval_metadata_and_status() {
 }
 
 #[test]
+fn source_forgetting_another_id_does_not_strand_a_pending_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let agent = fake(root, Arc::default());
+    let end = crate::current_unix_secs().unwrap() + 300;
+    let ctx = BlindBoxContext::external_source_connect(ID, &[2; 16], end).unwrap();
+    let request = json!({"type":"source.connect","source_id":ID,"approval":{"nonce":B64.encode([2;16]),"expires_at_unix":end},"blind_box":avault_core::seal_blind_box(&agent.keypair.public_key_b64(),TOKEN,&ctx).unwrap()});
+    fs::write(root.join("mode"), "pause:open").unwrap();
+    thread::scope(|scope| {
+        let task = scope.spawn(|| rpc(&agent, request));
+        wait_for(|| count(root, "paused") == 1);
+        let forget = json!({"type":"source.forget","source_id":"b".repeat(32)});
+        assert_eq!(rpc(&agent, forget)["ok"], true);
+        fs::write(root.join("resume"), "").unwrap();
+        assert_eq!(task.join().unwrap()["ok"], true);
+        assert!(agent.sources.registry().unwrap().connecting.is_empty());
+    });
+}
+
+#[test]
 fn source_five_minute_sleep_version_invalidation_and_no_sliding_idle() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -280,6 +300,46 @@ fn source_timeout_does_not_block_standard_delivery_or_grants() {
         assert_eq!(err["code"], "unreachable");
         assert_eq!(err["requests"], 4);
     });
+}
+
+#[test]
+fn source_inject_and_fetch_share_the_authenticated_field() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), Arc::default());
+    let env = env();
+    let secret = input(&env, "password");
+    let file = dir.path().join("explicit-output");
+    let local = avault_core::seal(&MASTER, "LOCAL", b"ok").unwrap();
+    let inject = json!({"type":"deliver.inject","format":"json","path":file,"secrets":[secret,{"name":"LOCAL","envelope":local}]});
+    assert_eq!(rpc(&agent, inject)["result"]["ok"], true);
+    let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(written == json!({"LOGIN":"synthetic-field","LOCAL":"ok"}));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            conn.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&request)
+            .to_lowercase()
+            .contains("authorization: bearer synthetic-field"));
+        conn.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsynthetic-field",
+        )
+        .unwrap();
+    });
+    let fetch = json!({"type":"deliver.fetch","auth":secret,"request":{"method":"GET","url":url,"allowed_hosts":["127.0.0.1"]}});
+    let reply = rpc(&agent, fetch);
+    assert_eq!(reply["result"]["status"], 200);
+    assert_eq!(reply["requests"], 0);
+    server.join().unwrap();
+    agent.begin_shutdown();
+    wait_for(|| count(dir.path(), "eof") == 1);
 }
 
 #[test]
