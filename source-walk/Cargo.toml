@@ -1,0 +1,22 @@
+[package]
+name = "source-walk"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.75"
+publish = false
+
+# Deliberately outside the shipping workspace. No changes to avault's build.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+avault-core = { path = "../crates/avault-core" }
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.4", features = ["process", "event", "net", "fs"] }

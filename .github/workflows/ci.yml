@@ -230,6 +230,8 @@ jobs:
           tar -C "$RUNNER_TEMP/unpacked" -xzf "$RUNNER_TEMP/avault-linux-x64.tar.gz"
           build-support/check-packed-helper.sh "$RUNNER_TEMP/unpacked"
           build-support/op-helper-smoke.py "$RUNNER_TEMP/unpacked/$OP_HELPER_FILE"
+          cargo build --locked --release --manifest-path source-walk/Cargo.toml
+          cp source-walk/target/release/source-walk "$RUNNER_TEMP/unpacked/source-walk"
 
       - name: A helper that is not the one built in fails the check
         run: |
@@ -242,3 +244,14 @@ jobs:
             echo "::error::check-packed-helper.sh accepted a helper with another sum."
             exit 1
           fi
+
+      - name: Keep only the disposable Linux x64 trio
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: source-walk-linux-x64
+          path: |
+            ${{ runner.temp }}/unpacked/avault
+            ${{ runner.temp }}/unpacked/avault-op-*
+            ${{ runner.temp }}/unpacked/source-walk
+          retention-days: 1
+          if-no-files-found: error
