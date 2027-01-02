@@ -83,6 +83,22 @@ impl BlindBoxContext {
         Self::new(BLIND_BOX_PURPOSE_SEAL, name)
     }
 
+    /// Bind a token to a single external-source connection, never a User Vault seal.
+    pub fn external_source_connect(
+        source: &str,
+        nonce: &[u8],
+        expires_at_unix: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            crate::external_source::valid_source(source),
+            "invalid source id"
+        );
+        anyhow::ensure!((16..=128).contains(&nonce.len()), "invalid approval nonce");
+        Ok(Self::new("external-source-connect", source)
+            .with_scheme("onepassword")
+            .with_approval(nonce, expires_at_unix))
+    }
+
     /// Context for a standard Ed25519/Solana keypair import.
     pub fn keypair_import(name: &str, curve: &str, format: &str) -> Self {
         Self::new("keypair-import", name).with_scheme(&format!("{curve}:{format}"))
