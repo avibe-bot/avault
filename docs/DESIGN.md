@@ -356,7 +356,9 @@ record cannot make `system unseal` open it. A User Vault reader also rejects an 
 
 A 1Password service account token opens one or more vaults. Avibe stores an opaque
 **source envelope** and metadata, not a mirror of its fields. The browser seals
-the token to the resident agent's `pubkey`. The agent checks the home-issued
+the token to the resident agent's `pubkey` on macOS and Linux. The Windows
+contract in Appendix C substitutes a one-shot recipient, an account lock and a
+different helper transport. On the resident path the agent checks the home-issued
 approval, opens the blind box, asks the pinned helper which vaults are shared
 and binds the token to **all** of them. No verb returns the token, not even `system
 unseal`, `rebox`, or delivery. No generic `seal` box opens as a connection or
@@ -1664,6 +1666,123 @@ expiry; an in-flight one may finish. No timer asks the provider or extends
 these limits. The agent idle option expires grants and the store master, not
 this cache. Refusal, revocation, loss of all vaults, forget and shutdown clear
 all held values of the source and end the helper.
+
+### External source transport (Windows contract, one-shot avault)
+
+This section specifies the Windows boundary; it does not enable a target. The
+agent socket, grant cache and five-minute proof rule above are Unix-only.
+Windows keeps **only the SDK session** between uses, never a usable field
+cache. `op-helper/PROTOCOL.md` specifies the bootstrap, pipe name, mutual proof,
+record bytes and teardown; `tests/vectors/windows_source_pipe.json` covers both
+initial discovery and reuse. The same-user residual in §17 still applies.
+
+**Connection and custody.** Use the existing one-shot `pubkey`, derived from
+`machine.key` (`pubkey_cmd`), **not** an agent's ephemeral key. As on Unix,
+only the instance owner may connect, replace or disconnect. For `source.connect`
+avault checks the canonical source id, the approval nonce (standard base64,
+16–128 decoded bytes), `now < expires_at_unix <= now + 300`, and the same
+`external-source-connect` blind-box AAD including the nonce and expiry. Check
+expiry again before committing. A new process has no spent-nonce set: a box
+alone could be presented twice while valid. Avibe's service, not the CLI,
+binds the challenge to that owner session, source and replacement, atomically
+consumes it **before** dispatch, and never persists the box. A failed attempt
+needs a fresh challenge. A replacement uses a fresh source id.
+
+Before sealing as in §10.1a, protect **only the source token** with Windows
+user-scope DPAPI. Use `CryptProtectData` / `CryptUnprotectData` with
+`CRYPTPROTECT_UI_FORBIDDEN`, no machine flag, no prompt, and the 32 ASCII
+source characters as additional entropy. Put the resulting blob inside the
+machine envelope. Replace `machine-aesgcm-v1` by `machine-dpapi-aesgcm-v1` in
+the envelope, `wrap_meta` and the AAD of **both** layers. Reject the other
+platform's scheme in both directions, without retry or implicit migration.
+Authenticate and unwrap the entire envelope and unprotect before using even a
+warm helper. On failure return `cannot_open` without contacting it. A copied
+home including the file key is insufficient. No change to the owner's other
+secrets, store, export or recovery rules. Wipe temporary plaintext, including
+DPAPI output before freeing it. Neither token nor field goes through Python,
+argv, diagnostics, a backup or a staging file.
+
+**Service and client.** `avault.exe source exchange` takes a single JSON
+object on stdin and returns a single result frame as above (1 MiB each).
+Use `source.connect`, `source.list`, `source.item`, `source.status` and
+`source.forget`, plus `deliver.run`, `deliver.inject`, `deliver.fetch` and
+`totp` with the same source inputs and delivery policy. No raw `read` verb.
+Keep a run's command streams separate from its control result. No grant
+substitution: reject Protected inputs and grant ids here. Existing local-only
+paths do not change. `probe:false` authenticates locally, reports unknown
+observations and zero held values; `probe:true` reads a fresh version. Always
+read each selected item afresh, grouping fields of one item for one use only.
+Keep the vault binding, active-item, typed projection and TOTP checks above.
+No timer contacts 1Password. Use measured counts, since even a read can cost
+an extra list after a change.
+
+- Only the service invokes a launch-capable exchange. In addition to connect,
+  `{"type":"source.ensure","envelope":{}}` prepares a current source for use;
+  the result identifies the ordinary pipe or returns the private `once` suffix.
+  The service checks the current envelope and serializes starts with retirement.
+  It owns a separate lifetime signal per helper, not tied to the launching
+  avault's output. A command unable to reach a helper asks the service; it
+  cannot start one as a last resort. The service never accepts a command to
+  run on its behalf. The command and its one-shot client stay in their job.
+- Check the SID on the actual pipe handle **before** any bytes. A foreign or
+  unverifiable owner is `pipe_untrusted`: no request, no new name, no private
+  fallback. Access denied alone proves nothing. For a write denial, a fresh
+  `READ_CONTROL` owner check can establish same-user ownership but cannot
+  authorize I/O on another handle. Resolve first-start contention by waiting
+  for the winner, not by opening two sessions. A missing name permits a
+  service start. Only verified same-user unavailability before dispatch
+  (elevation or exit) permits a private helper for this use. It must pass
+  the identical owner and token checks. A failed proof or corrupt record is
+  `failed`, never a downgrade or an automatic replay.
+- Report `requests` and `requests_by_source` on successes **and failures**,
+  including startup and private use. Charge each exchange once; add a top-level
+  `one_shot_sources` array of the affected source ids (unique, sorted; empty
+  otherwise). The service accounts for its own opens; clients account for
+  their own replies. Do not replay a possibly dispatched delivery.
+- `source.forget` needs only the id, not an openable token. Fence new starts
+  and cancel pending work before retirement; end the old helper on disconnect,
+  replacement, Quit, Stop, reset and binary update. A private use also ends
+  at completion or cancellation. Close the service's lifetime signal even if
+  the pipe is occupied. Confirm exit, not merely an attempted end. Use
+  separate verified generations; defer removal of a busy old executable rather
+  than replacing it in place or failing the update. No reuse across pins.
+
+**Executable boundary.** The keyless `source helper` reports the pinned sibling
+`avault-op-<first 12 hex>.exe` and full hash, or nulls as above. Do not expose
+Windows support from a version number alone. Sign the helper first, embed its
+finished SHA-256 in avault, then sign avault. Publish only the checked pair.
+Launch from a private verified directory, pin the image against substitution
+through process creation, and pass an explicit handle list.
+
+**Proposed crash-dump boundary.** `avault-store/src/lib.rs` (`harden_process_memory`,
+line 365 in 0.1.23) sets only `SEM_NOGPFAULTERRORBOX` on Windows. Microsoft
+Learn's *WerSetFlags* describes `WER_FAULT_REPORTING_FLAG_NOHEAP` as excluding
+heap information, not forbidding dumps. *Collecting User-Mode Dumps* describes
+local dump collection as independent of reporting. For Windows sources, before
+reading secrets, require both settings in avault and the helper, a protected
+user-only helper process DACL and no helper diagnostics or dump writer.
+Check the native registry view at
+`HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps`.
+Refuse a machine-wide policy **or** a per-image key for `avault.exe` or the
+exact pinned helper basename. Conservatively treat the root's presence, even
+empty or containing only other applications' subkeys, as potentially enabling
+defaults. Only definite absence passes; unreadable policy or failure to apply
+reporting safeguards also refuses with `crash_dump_policy`. Do not change
+machine policy. This may exclude developer machines. An administrator changing
+policy after the check, a debugger, the paging file and the sleep image remain
+outside this guarantee. SDK, Go and WebAssembly copies can remain until process
+exit, even for `item`.
+
+**Windows acceptance checks (not claims of coverage).** With Defender on,
+check a second user's first-instance claim (no byte, no delivery), simultaneous
+starts (one SDK open), immediate caller EOF with the helper alive, ten uses
+and their measured requests, and expiry across sleep. Check elevated start
+then ordinary use **and stop**, including actual process exit, stop during
+work, update and reset. Verify crash-reporting policy and absence of dumps
+with a synthetic fault on an isolated host, including a configured local-dump
+policy. Check `cannot_open` under another account with a copied home and after
+an administrative reset and fresh logon of a local account; distinguish that
+from a normal password change or managed recovery.
 
 ### System credential transport
 
