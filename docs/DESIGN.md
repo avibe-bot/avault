@@ -1683,8 +1683,10 @@ reveal the token without opening the DPAPI-protected source envelope.
 
 For each `source.challenge` avault generates a fresh X25519 pair. Return its
 public key and fingerprint, plus the private half protected by user-scope
-DPAPI as below, with additional entropy `ASCII(source) || decoded_nonce`.
-Only the public half and challenge go to the browser. The service keeps the
+DPAPI as below, with additional entropy
+`ASCII("avault:source:connect-key:v1:") || ASCII(source) || decoded_nonce`.
+This domain is distinct from the token's. Only the public half and challenge
+go to the browser. The service keeps the
 protected private half **only in memory** with the challenge, bound to the
 owner session, source and replacement. It atomically takes and forgets that
 state before dispatching `source.connect` with the protected half, approval
