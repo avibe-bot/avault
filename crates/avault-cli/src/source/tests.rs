@@ -25,6 +25,8 @@ fn rpc(agent: &AgentShared, v: Value) -> Value {
     let text = std::str::from_utf8(&frame).unwrap();
     for bad in [
         "ops_synthetic_only",
+        "ops_second_only",
+        "second-field",
         "synthetic-field",
         "fake-crash-diagnostic",
         "helper-diagnostic-not-for-user",
@@ -32,7 +34,19 @@ fn rpc(agent: &AgentShared, v: Value) -> Value {
     ] {
         assert!(!text.contains(bad));
     }
-    serde_json::from_slice(&frame).unwrap()
+    let response: Value = serde_json::from_slice(&frame).unwrap();
+    if let Some(n) = response.get("requests") {
+        let by_source = response["requests_by_source"].as_object().unwrap();
+        assert!(by_source.keys().all(|id| valid_source(id)));
+        assert_eq!(
+            by_source
+                .values()
+                .map(|count| count.as_u64().unwrap())
+                .sum::<u64>(),
+            n.as_u64().unwrap()
+        );
+    }
+    response
 }
 fn env() -> Value {
     json!(SourceEnvelope::seal(&MASTER, ID, &[VAULT.into(), OTHER.into()], TOKEN).unwrap())
@@ -145,7 +159,7 @@ fn source_connect_all_vaults_approval_metadata_and_status() {
     assert_eq!(env["vaults"], json!([VAULT, OTHER]));
     assert!(connected["result"].get("entries").is_none());
     assert_eq!(connected["result"]["vaults"][1]["content_version"], 7);
-    wait_for(|| count(root, "eof") == 1);
+    assert_eq!(count(root, "eof"), 0);
     let info = rpc(&agent, status(env, false));
     assert_eq!(info["requests"], 0);
     assert_eq!(info["result"]["vaults"][0]["held_values"], 0);
@@ -154,7 +168,7 @@ fn source_connect_all_vaults_approval_metadata_and_status() {
         &agent,
         json!({"type":"source.list","vault_id":VAULT,"envelope":env}),
     );
-    assert_eq!(list["requests"], 10);
+    assert_eq!(list["requests"], 2);
     assert_eq!(list["result"]["title"], "Example");
     let entries = &list["result"]["entries"];
     assert_eq!(entries[0]["hosts"], json!(["example.org"]));
@@ -165,12 +179,13 @@ fn source_connect_all_vaults_approval_metadata_and_status() {
         json!({"type":"source.item","vault_id":VAULT,"item_id":ITEM,"envelope":env}),
     );
     assert_eq!(item["result"]["fields"][0]["empty"], false);
-    assert_eq!(count(root, "bound"), 2);
+    assert_eq!(count(root, "bound"), 0);
     assert_eq!(count(root, "discover"), 1);
     assert_eq!(
         rpc(&agent, json!({"type":"source.forget","source_id":ID}))["ok"],
         true
     );
+    wait_for(|| count(root, "eof") == 1);
     assert_eq!(rpc(&agent, request)["code"], "failed");
 }
 
@@ -209,7 +224,7 @@ fn source_reopened_helper_cannot_enlarge_the_bound_set() {
     assert_eq!(count(root, "read"), 0);
     wait_for(|| count(root, "eof") == 1);
     fs::write(root.join("mode"), "extra:version").unwrap();
-    assert_eq!(rpc(&agent, run(&env, "password"))["requests"], 10);
+    assert_eq!(rpc(&agent, run(&env, "password"))["requests"], 9);
     assert_eq!(rpc(&agent, status(&env, true))["code"], "failed");
     wait_for(|| count(root, "eof") == 2);
     let info = rpc(&agent, status(&env, false));
@@ -252,7 +267,7 @@ fn source_five_minute_sleep_version_invalidation_and_no_sliding_idle() {
     let a = run(&env, "password");
     let b = run(&env, "username");
     assert_eq!(rpc(&agent, a.clone())["result"]["exit_code"], 0);
-    assert_eq!(rpc(&agent, b.clone())["requests"], 2);
+    assert_eq!(rpc(&agent, b.clone())["requests"], 1);
     let mut forged = env.clone();
     forged["ciphertext"] = json!("AAAA");
     assert_eq!(rpc(&agent, run(&forged, "password"))["code"], "cannot_open");
@@ -268,18 +283,21 @@ fn source_five_minute_sleep_version_invalidation_and_no_sliding_idle() {
     assert_eq!(count(root, "version"), 2);
     fs::write(root.join("mode"), "").unwrap();
     fs::write(root.join("version"), "2").unwrap();
-    assert_eq!(rpc(&agent, a.clone())["requests"], 3);
+    assert_eq!(rpc(&agent, a.clone())["requests"], 2);
     assert_eq!(
         rpc(&agent, status(&env, false))["result"]["vaults"][0]["held_values"],
         1
     );
-    assert_eq!(rpc(&agent, b)["requests"], 2);
+    assert_eq!(rpc(&agent, b)["requests"], 1);
     secs.store(1200, Ordering::SeqCst);
     agent.purge().unwrap();
     assert_eq!(
         rpc(&agent, status(&env, false))["result"]["vaults"][0]["held_values"],
         0
     );
+    assert_eq!(count(root, "eof"), 0);
+    secs.store(3900, Ordering::SeqCst);
+    agent.purge().unwrap();
     wait_for(|| count(root, "eof") == 1);
     fs::write(root.join("mode"), "open:token_refused").unwrap();
     assert_eq!(rpc(&agent, a)["code"], "revoked");
@@ -295,13 +313,13 @@ fn source_proofs_span_all_vaults_but_invalidation_is_local() {
     let a = run(&env, "password");
     let mut b = a.clone();
     b["secrets"][0]["vault_id"] = json!(OTHER);
-    assert_eq!(rpc(&agent, a.clone())["requests"], 10);
+    assert_eq!(rpc(&agent, a.clone())["requests"], 9);
     secs.store(100, Ordering::SeqCst);
-    assert_eq!(rpc(&agent, b.clone())["requests"], 2);
+    assert_eq!(rpc(&agent, b.clone())["requests"], 1);
     secs.store(300, Ordering::SeqCst);
     fs::write(root.join("version"), "2").unwrap();
-    assert_eq!(rpc(&agent, b.clone())["requests"], 0);
-    assert_eq!(rpc(&agent, a.clone())["requests"], 3);
+    assert_eq!(rpc(&agent, b.clone())["requests"], 1);
+    assert_eq!(rpc(&agent, a.clone())["requests"], 1);
     let info = rpc(&agent, status(&env, false));
     for index in 0..2 {
         assert_eq!(info["result"]["vaults"][index]["proof_age_secs"], 0);
@@ -347,14 +365,14 @@ fn source_named_operations_never_refresh_or_forget_another_vault() {
     let a = run(&env, "password");
     let mut b = a.clone();
     b["secrets"][0]["vault_id"] = json!(OTHER);
-    assert_eq!(rpc(&agent, b.clone())["requests"], 10);
+    assert_eq!(rpc(&agent, b.clone())["requests"], 9);
     let list = json!({"type":"source.list","vault_id":VAULT,"envelope":env});
     let item = json!({"type":"source.item","vault_id":VAULT,"envelope":env,"item_id":ITEM});
     for (at, req) in [(50, a.clone()), (100, list.clone()), (150, item)] {
         secs.store(at, Ordering::SeqCst);
         assert_eq!(rpc(&agent, req)["ok"], true);
         let info = rpc(&agent, status(&env, false));
-        assert_eq!(info["result"]["vaults"][0]["proof_age_secs"], 0);
+        assert_eq!(info["result"]["vaults"][0]["proof_age_secs"], at % 100);
         assert_eq!(info["result"]["vaults"][1]["proof_age_secs"], at);
     }
     fs::write(root.join("mode"), "gone").unwrap();
@@ -394,8 +412,155 @@ fn source_equal_versions_using_a_every_minute_cannot_extend_b() {
     b["command"] = json!(["/bin/sh", "-c", "test \"$LOGIN\" = changed"]);
     let reply = rpc(&agent, b);
     assert_eq!(reply["result"]["exit_code"], 0);
-    assert_eq!(reply["requests"], 2);
+    assert_eq!(reply["requests"], 1);
     assert_eq!(count(root, "read"), 3);
+}
+
+#[test]
+fn source_echoed_versions_do_not_renew_the_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let secs = Arc::new(AtomicU64::new(0));
+    let agent = fake(root, secs.clone());
+    let env = env();
+    for minute in 0..=6 {
+        secs.store(minute * 60, Ordering::SeqCst);
+        let reply = rpc(&agent, run(&env, &format!("field_{minute}")));
+        assert_eq!(reply["result"]["exit_code"], 0);
+        assert_eq!(count(root, "version"), usize::from(minute >= 5));
+        let info = rpc(&agent, status(&env, false));
+        assert_eq!(
+            info["result"]["vaults"][0]["proof_age_secs"],
+            minute * 60 % 300
+        );
+    }
+    assert_eq!(count(root, "proven"), 7);
+    assert_eq!(count(root, "open"), 1);
+}
+
+#[test]
+fn source_changed_number_requires_independent_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let secs = Arc::new(AtomicU64::new(0));
+    let agent = fake(root, secs.clone());
+    let env = env();
+    assert_eq!(rpc(&agent, run(&env, "password"))["requests"], 9);
+    secs.store(60, Ordering::SeqCst);
+    fs::write(root.join("mode"), "mismatch").unwrap();
+    let reply = rpc(&agent, run(&env, "username"));
+    assert_eq!(reply["result"]["exit_code"], 0);
+    assert_eq!(reply["requests"], 3); // discard, prove, read again
+    assert_eq!(count(root, "version"), 1);
+    let info = rpc(&agent, status(&env, false));
+    assert_eq!(info["result"]["vaults"][0]["held_values"], 1);
+    assert_eq!(info["result"]["vaults"][0]["content_version"], 1);
+    secs.store(90, Ordering::SeqCst);
+    fs::write(root.join("version"), "3").unwrap();
+    fs::write(root.join("mode"), "higher").unwrap();
+    assert_eq!(rpc(&agent, run(&env, "password"))["requests"], 2);
+    let info = rpc(&agent, status(&env, false));
+    assert_eq!(info["result"]["vaults"][0]["held_values"], 1);
+    assert_eq!(info["result"]["vaults"][0]["content_version"], 3);
+    assert_eq!(info["result"]["vaults"][0]["proof_age_secs"], 0);
+    assert_eq!(info["result"]["vaults"][1]["proof_age_secs"], 30);
+    assert_eq!(count(root, "version"), 1);
+}
+
+#[test]
+fn source_helper_expires_after_sleep_or_twelve_hours_even_with_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let secs = Arc::new(AtomicU64::new(0));
+    let agent = fake(root, secs.clone());
+    let env = env();
+    assert_eq!(rpc(&agent, status(&env, true))["requests"], 8);
+    secs.store(3599, Ordering::SeqCst);
+    agent.purge().unwrap();
+    assert_eq!(count(root, "eof"), 0);
+    secs.store(3600, Ordering::SeqCst);
+    assert_eq!(rpc(&agent, status(&env, true))["requests"], 8); // no purge after waking
+    wait_for(|| count(root, "eof") == 1);
+    for n in 1..24 {
+        secs.store(3600 + 1800 * n, Ordering::SeqCst);
+        assert_eq!(rpc(&agent, status(&env, true))["requests"], 1);
+    }
+    secs.store(3600 + 12 * 3600, Ordering::SeqCst);
+    assert_eq!(rpc(&agent, status(&env, true))["requests"], 8);
+    wait_for(|| count(root, "eof") == 2);
+    assert_eq!(count(root, "bound"), 3);
+    assert_eq!(count(root, "version"), 23);
+}
+
+const SECOND_ID: &str = "22112233445566778899aabbccddeeff";
+fn two_accounts(env: &Value) -> Value {
+    let second = json!(SourceEnvelope::seal(
+        &MASTER,
+        SECOND_ID,
+        &[VAULT.into(), OTHER.into()],
+        b"ops_second_only"
+    )
+    .unwrap());
+    let mut request = run(env, "password");
+    let mut other = input(&second, "password");
+    other["name"] = json!("WORK");
+    other["env"] = json!("WORK");
+    request["secrets"].as_array_mut().unwrap().insert(0, other);
+    request["command"] = json!([
+        "/bin/sh",
+        "-c",
+        "test \"$LOGIN\" = synthetic-field && test \"$WORK\" = second-field"
+    ]);
+    request
+}
+
+#[test]
+fn source_several_accounts_are_isolated_and_metered_even_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let agent = fake(root, Arc::default());
+    let env = env();
+    let request = two_accounts(&env);
+    let mut conflict = request.clone();
+    conflict["secrets"][0]["source_envelope"]["source"] = json!(ID);
+    assert_eq!(rpc(&agent, conflict)["requests"], 0);
+    assert_eq!(count(root, "open"), 0);
+    fs::write(root.join("mode"), "second:limit").unwrap();
+    let denied = rpc(&agent, request.clone());
+    assert_eq!(denied["code"], "limit");
+    assert_eq!(denied["requests_by_source"], json!({(ID):9,(SECOND_ID):9}));
+    assert!(denied.get("result").is_none());
+    fs::write(root.join("mode"), "").unwrap();
+    let success = rpc(&agent, request.clone());
+    assert_eq!(success["result"]["exit_code"], 0);
+    assert_eq!(success["requests_by_source"], json!({(ID):0,(SECOND_ID):1}));
+    assert_eq!(
+        rpc(&agent, request)["requests_by_source"],
+        json!({(ID):0,(SECOND_ID):0})
+    );
+    assert_eq!(count(root, "open"), 2);
+}
+
+#[test]
+fn source_slow_second_account_requires_rechecking_the_first_before_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let secs = Arc::new(AtomicU64::new(0));
+    let agent = fake(root, secs.clone());
+    let env = env();
+    assert_eq!(rpc(&agent, run(&env, "password"))["requests"], 9);
+    secs.store(250, Ordering::SeqCst);
+    fs::write(root.join("mode"), "second:pause").unwrap();
+    thread::scope(|scope| {
+        let task = scope.spawn(|| rpc(&agent, two_accounts(&env)));
+        wait_for(|| count(root, "paused") == 1);
+        secs.store(300, Ordering::SeqCst);
+        fs::write(root.join("resume"), "").unwrap();
+        let denied = task.join().unwrap();
+        assert_eq!(denied["code"], "unreachable");
+        assert_eq!(denied["requests_by_source"], json!({(ID):0,(SECOND_ID):9}));
+        assert!(denied.get("result").is_none());
+    });
 }
 
 #[test]
@@ -469,7 +634,11 @@ fn source_no_stale_handover_or_resurrection() {
         )
         .unwrap();
     sec.store(300, Ordering::SeqCst);
-    assert_eq!(batch.check(&agent.sources), Err(Code::Unreachable));
+    let batches = BTreeMap::from([(ID.to_owned(), batch)]);
+    assert_eq!(
+        Batch::check_all(&agent.sources, &batches),
+        Err(Code::Unreachable)
+    );
     fs::write(dir.path().join("mode"), "version:vault_gone").unwrap();
     let env = json!(env);
     for probe in [true, false] {
@@ -511,13 +680,13 @@ fn source_single_flight_and_forget() {
                         batch.get(VAULT, ITEM, "password").unwrap().as_slice()
                             == b"synthetic-field"
                     );
-                    usage.requests
+                    usage.requests()
                 })
             })
             .collect();
         assert_eq!(
             handles.into_iter().map(|h| h.join().unwrap()).sum::<u64>(),
-            10
+            9
         );
     });
     assert_eq!(count(dir.path(), "read"), 1);
@@ -643,7 +812,7 @@ fn source_types_mixed_inputs_one_shot_and_sanitized_failure() {
     .unwrap();
     let error = rpc(&agent, request);
     assert_eq!(error["code"], "failed");
-    assert_eq!(error["requests"], 12);
+    assert_eq!(error["requests"], 4);
 }
 
 // A real agent process death, not Drop: a running exec child must not keep

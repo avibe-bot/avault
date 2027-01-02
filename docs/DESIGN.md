@@ -391,8 +391,9 @@ the executable or digest. For each start avault hashes the opened sibling
 executes that descriptor through `/proc/self/fd`; macOS copies those bytes into
 its own 0700 directory under the socket directory, rechecks the copy and
 removes differently named old copies. The helper alone needs the Mac JIT
-memory entitlement. Input closes on stop, forget or last-value expiry; the
-agent allows two seconds for exit before killing and reaping. Requests have a
+memory entitlement. Input closes on stop, forget, loss of all access or
+helper expiry (one hour idle, twelve hours maximum age, including sleep).
+The agent allows two seconds for exit before killing and reaping. Requests have a
 whole-exchange deadline (50 seconds for open, 30 otherwise), then kill. The
 helper disables core dumps before input, also disabling dumpability on Linux.
 
@@ -657,7 +658,7 @@ that the browser pins/attests (§11.4).
 
 ## 17. Honest residuals (collected)
 
-- **External sources share the Standard trust root.** A same-UID caller with the exact envelope can cause a delivery; local forget is not server revocation. The executable check is a fence against substitution, not a lock against a same-user attacker. Go and WebAssembly cannot guarantee wiping: process exit is the wipe. While it lives the client contains the token and residual bytes may remain even after a reply. The helper never stays resident merely for metadata. Values already delivered to a command, allowed host or explicitly requested inject file cannot be recalled. As for Standard, the consumer can disclose them. Server proofs cover changes received by 1Password, not a save still in transit.
+- **External sources share the Standard trust root.** A same-UID caller with the exact envelope can cause a delivery; local forget is not server revocation. The executable check is a fence against substitution, not a lock against a same-user attacker. Go and WebAssembly cannot guarantee wiping: process exit is the wipe. While it lives the client contains the token and residual bytes may remain even after a reply. What it read may remain in its memory for up to 60 minutes after last use, bounded by 12 hours from start (finish the current request only). This includes metadata-only uses. avault drops each cached field after 15 idle minutes. Values already delivered to a command, allowed host or explicitly requested inject file cannot be recalled. As for Standard, the consumer can disclose them. Server proofs cover changes received by 1Password, not a save still in transit.
 - **Standard-create transient plaintext** in Python if not using the blind box — bounded, acceptable, or eliminated by blind-box create (§11.3).
 - **`avault` pubkey distribution integrity** — in-boundary for standard; needs pin/attest for protected (§11.4).
 - **Standard tier ≠ machine-compromise resistance** — it is at-rest + use-gating + no-LLM-exposure, not "safe if the box is owned" (§4.1).
@@ -1528,28 +1529,30 @@ time **only**. Without a valid pin both fields are null and source operations
 fail with `helper_unavailable`.
 
 On the authenticated agent socket, use the normal success/error frame plus a
-**top-level** `requests` on every source operation and delivery with a source
-input, including failures. This sums the helper-reported HTTP attempts across
+**top-level** `requests` and `requests_by_source` on every source operation
+and delivery with a source input, including failures. The latter maps source
+id to count (empty on early rejection); `requests` is its sum. Count the
+helper-reported HTTP attempts across
 open, proof, retries and reads (0 for a cache hit). A killed or broken exchange
 without a usable answer counts as **one** of unknown size, not a measured
-count. Avibe owns rate budgeting. In the January 2027 trial, `open` cost 8
-requests once per helper start, `version` 1 with either one or two vaults,
-and `list` and `read` 2 each. These are observations, not constants: use the
+count. Avibe owns rate budgeting. In the January 2027 trial before reusing
+proofs, `open` cost 8 requests (6 with one named vault), `version` 1 with
+either one or two vaults, and `list`, `item` and `read` 2 each. These are observations, not constants: use the
 counts returned by the helper. Source replies fit 1 MiB including wrapper;
 otherwise `too_large`. Example frames (replace placeholders with §10.1a's
 envelope, the normal blind box and actual metadata):
 
 ```json
 {"type":"source.connect","source_id":"…","blind_box":{},"approval":{"nonce":"…","expires_at_unix":1800000300}}
-{"ok":true,"requests":8,"result":{"source_id":"…","envelope":{},"may_write":null,"vaults":[{"id":"…","title":"Example","content_version":14,"active_items":3}]}}
+{"ok":true,"requests":8,"requests_by_source":{"…":8},"result":{"source_id":"…","envelope":{},"may_write":null,"vaults":[{"id":"…","title":"Example","content_version":14,"active_items":3}]}}
 {"type":"source.list","envelope":{},"vault_id":"…"}
-{"ok":true,"requests":10,"result":{"content_version":14,"title":"Example","entries":[{"id":"…","title":"Example","category":"Login","hosts":["example.org"],"updated":"2027-01-02T05:16:15Z"}]}}
+{"ok":true,"requests":2,"requests_by_source":{"…":2},"result":{"content_version":14,"title":"Example","entries":[{"id":"…","title":"Example","category":"Login","hosts":["example.org"],"updated":"2027-01-02T05:16:15Z"}]}}
 {"type":"source.item","envelope":{},"vault_id":"…","item_id":"…"}
-{"ok":true,"requests":11,"result":{"fields":[{"id":"password","title":"Password","section":"Credentials","type":"Concealed","empty":false}]}}
+{"ok":true,"requests":1,"requests_by_source":{"…":1},"result":{"fields":[{"id":"password","title":"Password","section":"Credentials","type":"Concealed","empty":false}]}}
 {"type":"source.status","envelope":{},"probe":false}
-{"ok":true,"requests":0,"result":{"last_code":null,"vaults":[{"id":"…","gone":false,"proof_age_secs":18,"content_version":14,"held_values":1}]}}
+{"ok":true,"requests":0,"requests_by_source":{"…":0},"result":{"last_code":null,"vaults":[{"id":"…","gone":false,"proof_age_secs":18,"content_version":14,"held_values":1}]}}
 {"type":"source.forget","source_id":"…"}
-{"ok":true,"requests":0,"result":{"forgotten":true}}
+{"ok":true,"requests":0,"requests_by_source":{"…":0},"result":{"forgotten":true}}
 ```
 
 - Connect accepts no vault selection and returns no entries. No vault means
@@ -1591,8 +1594,11 @@ On `deliver.run`/`deliver.inject` replace any `secrets` element, on
 Keep `env`, `key`, request spec or `min_ttl_secs` as appropriate. No local
 `envelope`, inline release or extra selector. Item ids have the vault id
 alphabet/length; field ids are opaque UTF-8, 1–128 bytes, no control characters.
-One exact source envelope per delivery. Avibe owns naming, grants and host
-policy as for Standard. Only `totp` accepts type `Totp`; the helper gives only
+A delivery can mix accounts. Group by source id, rejecting two different
+envelopes for one id before I/O. Fetch each account through its own helper;
+only sealed values and references survive across account lookups. Recheck all
+proofs together before opening local keys and at handover. Avibe owns naming,
+grants and host policy as for Standard. Only `totp` accepts type `Totp`; the helper gives only
 the code and period. Bound the window from **before** the read, measure the
 remaining TTL again at return and ask once more on a crossing or insufficient
 TTL, waiting for the next window if needed. Never cache codes. One-shot
@@ -1604,17 +1610,24 @@ coalesces misses without holding state, grant or master locks over network I/O.
 Hold each value sealed under its own random key in a dedicated locked page.
 Use only under a proof younger than 300 seconds from the time **asked** on
 `BootInstant`, including sleep. Recheck at handover. Prove on demand when
-stale, one retry on transient failure, never in the background. The vault
-version proven **before** the read is authoritative. A single version request
-renews proofs for all shared vaults at the same instant. `read`, `list` and
-`item` renew only their named vault. A changed vault drops **only its own**
-values, keyed by `(vault, item, field)`; never compare entry timestamps. A
-missing bound vault loses its values and returns `vault_gone`, while the
-others remain usable. Idle values expire independently
-after 900 seconds (checked at use and during listener maintenance). The agent
-idle option expires grants and the store master, not the agent process or this
-cache. Refusal, revocation, loss of all vaults, forget and shutdown clear all held
-values of the source and end the helper.
+stale, one retry on transient failure, never in the background. A fresh
+`open` or one `version` proves all bound vaults at one instant. A `list`
+proves just its named vault. Supply the proven number on `read` and `item`
+only while fresh. A matching `proof:false` echo **never renews the time**.
+If the number differs, discard only that vault's values; with `proof:true`
+take its new number and the time the request began. With `proof:false`
+discard the payload and proof too, ask `version` once and try the read again.
+Never compare entry timestamps. A missing bound vault loses its values and
+returns `vault_gone`; the others remain usable.
+
+Each account's values are keyed by `(vault, item, field)` and expire after
+900 seconds idle. Its helper stays available, even after metadata-only use,
+until 60 minutes idle or 12 hours from start. Check both limits on the clock
+that includes sleep, at maintenance and before reuse. No new request after
+expiry; an in-flight one may finish. No timer asks the provider or extends
+these limits. The agent idle option expires grants and the store master, not
+this cache. Refusal, revocation, loss of all vaults, forget and shutdown clear
+all held values of the source and end the helper.
 
 ### System credential transport
 

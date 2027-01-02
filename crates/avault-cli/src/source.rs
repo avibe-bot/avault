@@ -11,7 +11,7 @@ pub(crate) use cache::{Batch, Cache};
 use cache::{Flight, Slot};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use wire::{Client, Request};
 use zeroize::Zeroizing;
 
@@ -60,13 +60,25 @@ impl std::error::Error for Code {}
 
 #[derive(Default)]
 pub(crate) struct Usage {
-    requests: u64,
+    requests_by_source: BTreeMap<String, u64>,
     retry_after_secs: Option<u64>,
     statuses: Vec<u16>,
     pub active: bool,
     pub source_verb: bool,
 }
 impl Usage {
+    pub fn include(&mut self, source: &str) {
+        self.active = true;
+        if valid_source(source) {
+            self.requests_by_source
+                .entry(source.to_owned())
+                .or_default();
+        }
+    }
+    fn requests(&self) -> u64 {
+        self.requests_by_source.values().sum()
+    }
+
     // Recognize source frames even on validation failure. The system credential
     // path has already been routed separately. Never copy secret-bearing fields.
     pub fn classify(frame: &[u8]) -> Self {
@@ -106,6 +118,7 @@ impl Usage {
         if !self.active {
             return Ok(Zeroizing::new(serde_json::to_vec(&result?)?));
         }
+        let requests = self.requests();
         let mut response = match result {
             Ok(v) => v,
             Err(e) => {
@@ -128,11 +141,12 @@ impl Usage {
                 v
             }
         };
-        response["requests"] = json!(self.requests);
+        response["requests"] = json!(requests);
+        response["requests_by_source"] = json!(self.requests_by_source);
         let mut out = Zeroizing::new(serde_json::to_vec(&response)?);
         if out.len() > 1 << 20 {
             out = Zeroizing::new(serde_json::to_vec(
-                &json!({"ok":false,"error":"too_large","code":"too_large","requests":self.requests}),
+                &json!({"ok":false,"error":"too_large","code":"too_large","requests":requests,"requests_by_source":self.requests_by_source}),
             )?);
         }
         Ok(out)
@@ -177,6 +191,12 @@ pub(crate) fn dispatch(
     let cache = &agent.sources;
     cache.launcher.check()?;
     let verb: Verb = serde_json::from_slice(frame).map_err(|_| Code::Failed)?;
+    usage.include(match &verb {
+        Verb::Connect { source_id, .. } | Verb::Forget { source_id } => source_id,
+        Verb::List { envelope, .. }
+        | Verb::Item { envelope, .. }
+        | Verb::Status { envelope, .. } => envelope.source(),
+    });
     let result = match verb {
         Verb::Connect {
             source_id,
@@ -213,15 +233,12 @@ pub(crate) fn dispatch(
             }
             let slot = cache.slot(&agent.master, &envelope)?;
             let mut flight = Flight::begin(cache, &agent.master, &slot)?;
-            let (frame, asked, _) = flight.request(
-                usage,
-                Request::Item {
-                    vault: &vault_id,
-                    item: &item_id,
-                },
-            )?;
+            let (frame, _) = flight.with_proof(usage, &vault_id, |proven| Request::Item {
+                vault: &vault_id,
+                item: &item_id,
+                proven,
+            })?;
             let reply: wire::ItemReply = wire::parse(&frame)?;
-            slot.observe(&vault_id, reply.content_version, asked)?;
             if reply.item.id != item_id || reply.item.fields.iter().any(|f| !valid_field(&f.id)) {
                 return Err(Code::Failed.into());
             }
@@ -234,8 +251,11 @@ pub(crate) fn dispatch(
             require_bound(&envelope, &vault_id)?;
             let slot = cache.slot(&agent.master, &envelope)?;
             let mut flight = Flight::begin(cache, &agent.master, &slot)?;
-            let (frame, asked, _) = flight.request(usage, Request::List { vault: &vault_id })?;
+            let (frame, asked) = flight.list(usage, &vault_id)?;
             let mut list: wire::List = wire::parse(&frame)?;
+            if !list.proof {
+                return Err(Code::Failed.into());
+            }
             slot.observe(&vault_id, list.content_version, asked)?;
             list.validate()?;
             json!({"title":list.title,"content_version":list.content_version,"entries":list.entries})
@@ -278,7 +298,8 @@ fn connect(
         }
         r.epoch
     };
-    let mut client = Client::new(cache.launcher.launch()?);
+    let started = (cache.clock)();
+    let mut client = Client::new(cache.launcher.launch()?, &id, started);
     {
         let mut r = cache.registry()?;
         if r.epoch != epoch || r.connecting.contains_key(&id) || r.slots.contains_key(&id) {
@@ -322,6 +343,7 @@ fn connect(
     {
         return Err(Code::Failed);
     }
+    slot.attach(client)?;
     r.spent.insert(approval.nonce, expires);
     r.slots.insert(id, slot);
     Ok(result)
@@ -347,6 +369,7 @@ pub(crate) fn totp(
     field: &str,
     min: Option<u64>,
 ) -> Result<TotpOutput> {
+    usage.include(env.source());
     require_bound(env, vault)?;
     if !valid_provider_id(item) || !valid_field(field) {
         return Err(Code::Failed);
@@ -355,17 +378,14 @@ pub(crate) fn totp(
     let slot = cache.slot(&agent.master, env)?;
     for attempt in 0..2 {
         let mut flight = Flight::begin(cache, &agent.master, &slot)?;
-        flight.refresh(usage, [vault])?;
-        let (frame, asked, before) = flight.request(
-            usage,
-            Request::Read {
-                vault,
-                item,
-                fields: &[field],
-            },
-        )?;
+        let fields = [field];
+        let (frame, before) = flight.with_proof(usage, vault, |proven| Request::Read {
+            vault,
+            item,
+            fields: &fields,
+            proven,
+        })?;
         let reply: wire::Read = wire::parse(&frame)?;
-        slot.observe(vault, reply.content_version, asked)?;
         let [value] = reply.values.as_slice() else {
             return Err(Code::Failed);
         };

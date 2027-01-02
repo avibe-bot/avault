@@ -5,6 +5,7 @@ use super::{
     Code, Result, Usage,
 };
 use avault_core::external_source::valid_provider_id;
+use avault_store::BootInstant;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -23,10 +24,14 @@ pub(super) enum Request<'a> {
     Item {
         vault: &'a str,
         item: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proven: Option<u64>,
     },
     Read {
         vault: &'a str,
         item: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proven: Option<u64>,
         fields: &'a [&'a str],
     },
 }
@@ -43,6 +48,7 @@ impl<'a> Request<'a> {
 }
 #[derive(Deserialize)]
 pub(super) struct Opened {
+    pub proof: bool,
     pub protocol: u64,
     pub vaults: Vec<VaultInfo>,
     pub may_write: Option<bool>,
@@ -72,10 +78,12 @@ pub(super) fn validate_vaults(vaults: &[VaultInfo], bound: Option<&[String]>) ->
 }
 #[derive(Deserialize)]
 pub(super) struct Version {
+    pub proof: bool,
     pub vaults: Vec<VaultInfo>,
 }
 #[derive(Deserialize)]
 pub(super) struct List {
+    pub proof: bool,
     pub content_version: u64,
     pub title: String,
     pub entries: Vec<Entry>,
@@ -91,7 +99,6 @@ pub(super) struct Entry {
 }
 #[derive(Deserialize)]
 pub(super) struct ItemReply {
-    pub content_version: u64,
     pub item: Item,
 }
 #[derive(Deserialize)]
@@ -109,6 +116,11 @@ pub(super) struct Field {
     kind: String,
     #[serde(default)]
     empty: bool,
+}
+#[derive(Deserialize)]
+pub(super) struct Evidence {
+    pub content_version: u64,
+    pub proof: bool,
 }
 #[derive(Deserialize)]
 pub(super) struct Read<'a> {
@@ -197,11 +209,24 @@ pub(super) fn parse<'a, T: Deserialize<'a>>(frame: &'a Frame) -> Result<T> {
 
 pub(super) struct Client {
     pub process: Process,
+    source: String,
+    started: BootInstant,
+    pub used: BootInstant,
     id: u64,
 }
 impl Client {
-    pub fn new(process: Process) -> Self {
-        Self { process, id: 0 }
+    pub fn new(process: Process, source: &str, started: BootInstant) -> Self {
+        Self {
+            process,
+            source: source.to_owned(),
+            started,
+            used: started,
+            id: 0,
+        }
+    }
+    pub fn expired(&self, now: BootInstant) -> bool {
+        now.duration_since(self.started).as_secs() >= 12 * 3600
+            || now.duration_since(self.used).as_secs() >= 3600
     }
     pub fn send(&mut self, usage: &mut Usage, request: Request<'_>) -> Result<Frame> {
         let open = matches!(request, Request::Open { .. });
@@ -222,13 +247,17 @@ impl Client {
         usage.retry_after_secs = None;
         usage.statuses.clear();
         // Charge one unknown request if no usable count comes back (including timeout).
-        usage.requests += 1;
+        let count = usage
+            .requests_by_source
+            .entry(self.source.clone())
+            .or_default();
+        *count += 1;
         let reply = self.process.call(frame, open)?;
         let h: Header = parse(&reply)?;
         if h.id != self.id {
             return Err(Code::Failed);
         }
-        usage.requests = usage.requests - 1 + u64::from(h.requests);
+        *count = *count - 1 + u64::from(h.requests);
         if h.ok && h.code.is_none() {
             return Ok(reply);
         }
@@ -271,7 +300,7 @@ impl Client {
         }
         let reply = self.send(usage, Request::Open { token, vaults })?;
         let opened: Opened = parse(&reply)?;
-        if opened.protocol != 1 {
+        if opened.protocol != 1 || !opened.proof {
             return Err(Code::Failed);
         }
         validate_vaults(&opened.vaults, vaults)?;

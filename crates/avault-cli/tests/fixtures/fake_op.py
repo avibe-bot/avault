@@ -23,11 +23,19 @@ def trace(word):
     with (root/'trace').open('a') as f:
         print(word, file=f)
 
+second = False
+mismatched = False
+
 def answer(req):
+    global second, mismatched
     op = req['op']
     trace(op)
     mode = (root/'mode').read_text()
     version = int((root/'version').read_text())
+    if second and mode == 'second:limit' and op == 'read':
+        return dict(ok=False, code='limit', requests=1, retry_after_secs=9)
+    if second and mode == 'second:pause':
+        mode = 'pause:read'
     if mode == 'pause:'+op:
         trace('paused')
         for _ in range(600):
@@ -48,17 +56,18 @@ def answer(req):
         # Well-formed, sorted, but not a subset of the authenticated ids.
         vaults.insert(1, dict(id='b'*26, title='Unbound', content_version=1, active_items=1))
     if op == 'open':
-        assert req['token'] == 'ops_synthetic_only'
+        second = req['token'] == 'ops_second_only'
+        assert second or req['token'] == 'ops_synthetic_only'
         assert 'vault' not in req
         if 'vaults' in req:
             assert req['vaults'] == [vault['id'], 'z'*26]
             trace('bound')
         else:
             trace('discover')
-        return dict(protocol=1,requests=8,vaults=vaults,may_write=None)
+        return dict(protocol=1,proof=True,requests=8,vaults=vaults,may_write=None)
     if op == 'version':
         assert set(req) == {'id','op'}
-        return dict(vaults=vaults)
+        return dict(vaults=vaults,proof=True)
     assert req['vault'] in (vault['id'], 'z'*26)
     if req['vault'] not in [v['id'] for v in vaults]:
         return dict(ok=False,code='vault_gone')
@@ -66,11 +75,19 @@ def answer(req):
         version = other_version
     if op == 'list':
         title = next(v['title'] for v in vaults if v['id'] == req['vault'])
-        return dict(content_version=version, entries=[item], title=title, requests=2)
+        return dict(content_version=version, proof=True, entries=[item], title=title, requests=2)
     if req['item'] != item['id']:
         return dict(ok=False,code='not_found')
+    proof = 'proven' not in req or mode == 'higher'
+    if not proof:
+        assert type(req['proven']) is int
+        trace('proven')
+        version = req['proven']
+        if mode == 'mismatch' and not mismatched:
+            version += 1
+            mismatched = True
     if op == 'item':
-        return dict(content_version=version,item=dict(item, version=9, fields=[dict(id='password',title='Login password',type='Concealed',value=noise)]))
+        return dict(content_version=version,proof=proof,item=dict(item, version=9, fields=[dict(id='password',title='Login password',type='Concealed',value=noise)]))
     assert op == 'read' and 1 <= len(set(req['fields'])) == len(req['fields']) <= 128
     values=[]
     for field in req['fields']:
@@ -80,8 +97,10 @@ def answer(req):
             values.append(dict(field=field,type='Totp',code='654321',period=30))
         else:
             value = b'changed' if version == 8 and req['vault'] == 'z'*26 else b'synthetic-field'
+            if second:
+                value = b'second-field'
             values.append(dict(field=field,type='Concealed',value=base64.b64encode(value).decode()))
-    return dict(values=values,content_version=version,item_version=9,requests=2)
+    return dict(values=values,content_version=version,proof=proof,item_version=9,requests=2 if proof else 1)
 
 while True:
     prefix=sys.stdin.buffer.read(4)

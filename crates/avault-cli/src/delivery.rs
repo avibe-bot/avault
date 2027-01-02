@@ -5,7 +5,7 @@ use super::*;
 pub(super) struct Delivery {
     grant: Option<GrantKey>,
     standard: bool,
-    batch: Option<source::Batch>,
+    batches: BTreeMap<String, source::Batch>,
 }
 
 impl Delivery {
@@ -17,8 +17,9 @@ impl Delivery {
     ) -> anyhow::Result<Self> {
         let mut standard = false;
         let mut protected = false;
-        let mut refs = BTreeSet::new();
-        let mut envelope = None;
+        // Validate the entire plan before any account is contacted. One
+        // source id must identify exactly one authenticated envelope.
+        let mut groups = BTreeMap::new();
         for material in inputs {
             match material {
                 Material::Local { tier, .. } => match tier {
@@ -32,12 +33,13 @@ impl Delivery {
                     field_id,
                     ..
                 } => {
-                    usage.active = true;
+                    let id = source_envelope.source();
+                    usage.include(id);
                     source::require_bound(source_envelope, vault_id)?;
-                    if envelope
-                        .replace(source_envelope.as_ref())
-                        .is_some_and(|prev| prev != source_envelope.as_ref())
-                    {
+                    let (env, refs) = groups
+                        .entry(id)
+                        .or_insert_with(|| (source_envelope.as_ref(), BTreeSet::new()));
+                    if *env != source_envelope.as_ref() {
                         bail!("conflicting source inputs");
                     }
                     if !avault_core::external_source::valid_provider_id(item_id)
@@ -55,20 +57,17 @@ impl Delivery {
         if protected && grant.is_none() {
             bail!("grant_id is required");
         }
-        let batch = if let Some(env) = envelope {
-            Some(agent.sources.batch(
-                &agent.master,
-                usage,
-                env,
-                &refs.into_iter().collect::<Vec<_>>(),
-            )?)
-        } else {
-            None
-        };
+        let mut batches = BTreeMap::new();
+        for (id, (env, refs)) in groups {
+            let keys = refs.into_iter().collect::<Vec<_>>();
+            let batch = agent.sources.batch(&agent.master, usage, env, &keys)?;
+            batches.insert(id.to_owned(), batch);
+        }
+        source::Batch::check_all(&agent.sources, &batches)?;
         Ok(Self {
             grant,
             standard,
-            batch,
+            batches,
         })
     }
 
@@ -82,7 +81,7 @@ impl Delivery {
                 f(&Keys {
                     grant: Some(grant),
                     master,
-                    batch: self.batch.as_ref(),
+                    batches: &self.batches,
                 })
             })
         } else {
@@ -94,15 +93,13 @@ impl Delivery {
             f(&Keys {
                 grant: None,
                 master: master.as_deref(),
-                batch: self.batch.as_ref(),
+                batches: &self.batches,
             })
         }
     }
 
     pub(super) fn hand_over(self, agent: &AgentShared) -> anyhow::Result<()> {
-        if let Some(batch) = self.batch {
-            batch.check(&agent.sources)?;
-        }
+        source::Batch::check_all(&agent.sources, &self.batches)?;
         Ok(())
     }
 }
@@ -110,7 +107,7 @@ impl Delivery {
 pub(super) struct Keys<'a> {
     master: Option<&'a MasterKey>,
     grant: Option<&'a GrantEntry>,
-    batch: Option<&'a source::Batch>,
+    batches: &'a BTreeMap<String, source::Batch>,
 }
 impl Keys<'_> {
     pub(super) fn value(
@@ -137,12 +134,14 @@ impl Keys<'_> {
                 self.grant.context("grant is missing or expired")?,
             ),
             Material::Source {
+                source_envelope,
                 vault_id,
                 item_id,
                 field_id,
                 ..
             } => Ok(self
-                .batch
+                .batches
+                .get(source_envelope.source())
                 .context("missing source")?
                 .get(vault_id, item_id, field_id)?),
         }

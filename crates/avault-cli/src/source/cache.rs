@@ -66,7 +66,11 @@ struct State {
 impl State {
     fn expire(&mut self, now: BootInstant) {
         self.held.retain(|_, v| now.duration_since(v.used) < IDLE);
-        if self.held.is_empty() {
+        if self
+            .client
+            .as_ref()
+            .is_some_and(|client| client.expired(now))
+        {
             self.client = None;
         }
     }
@@ -124,6 +128,10 @@ impl Slot {
             stop.close();
         }
         self.ready.notify_all();
+    }
+    pub fn attach(&self, client: Client) -> Result<()> {
+        self.lock()?.client = Some(client);
+        Ok(())
     }
     pub fn observe(&self, vault: &str, version: u64, asked: BootInstant) -> Result<()> {
         self.lock()?.observe(vault, Some(version), asked);
@@ -272,10 +280,10 @@ impl Drop for Flight<'_> {
         let mut s = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
         s.busy = false;
         s.stop = None;
-        s.expire((self.cache.clock)());
-        if !s.closed && !s.held.is_empty() {
+        if !s.closed {
             s.client = self.client.take();
         }
+        s.expire((self.cache.clock)());
         self.slot.ready.notify_all();
     }
 }
@@ -299,64 +307,47 @@ impl<'a> Flight<'a> {
             client,
         })
     }
-    fn ensure_open(&mut self, usage: &mut Usage) -> Result<()> {
-        if self.client.is_some() {
-            return Ok(());
+    // A new client's open proves the entire set already. A subsequent
+    // version would spend a second request for the same evidence.
+    fn ensure_open(&mut self, usage: &mut Usage) -> Result<bool> {
+        let now = (self.cache.clock)();
+        if self.client.as_ref().is_some_and(|c| !c.expired(now)) {
+            return Ok(false);
         }
+        self.client = None;
         let env = &self.slot.envelope;
         let token = token(self.master, env)?;
-        let mut client = Client::new(self.cache.launcher.launch()?);
+        let started = (self.cache.clock)();
+        let mut client = Client::new(self.cache.launcher.launch()?, env.source(), started);
         self.slot.lock()?.stop = Some(client.process.stop.clone());
         let asked = (self.cache.clock)();
-        let opened = client
-            .open(usage, &token, Some(env.vaults()))
-            .map_err(|e| {
-                if e == Code::TokenRefused {
-                    Code::Revoked
-                } else {
-                    e
-                }
-            })?;
-        // An open may invalidate but never refresh old values on a failed
-        // version retry. In particular a partial reopen is not source-wide loss.
-        let mut s = self.slot.lock()?;
-        for id in env.vaults() {
-            let current = opened
-                .vaults
-                .iter()
-                .find(|v| &v.id == id)
-                .map(|v| v.content_version);
-            if current.is_none() {
-                s.observe(id, None, asked);
-            } else if s.proofs.get(id).and_then(|p| p.0) != current {
-                s.held.retain(|k, _| &k.0 != id);
-                s.proofs.remove(id);
+        client.used = asked;
+        let reply = client.open(usage, &token, Some(env.vaults())).map_err(|e| {
+            if e == Code::TokenRefused {
+                Code::Revoked
+            } else {
+                e
             }
-        }
-        drop(s);
+        });
+        drop(token);
+        let opened = self.record(reply, None, asked)?;
+        self.slot.observe_all(&opened.vaults, asked)?;
         self.client = Some(client);
+        self.check_age(asked)?;
+        Ok(true)
+    }
+    fn check_age(&self, asked: BootInstant) -> Result<()> {
+        if (self.cache.clock)().duration_since(asked) >= PROOF {
+            return Err(Code::Unreachable);
+        }
         Ok(())
     }
-    pub fn request(
+    fn record<T>(
         &mut self,
-        usage: &mut Usage,
-        request: Request<'_>,
-    ) -> Result<(Frame, BootInstant, u64)> {
-        // Only a named operation can report the loss of just one vault.
-        // An error during open (even on behalf of a read) is not named.
-        let mut asked = (self.cache.clock)();
-        let mut named = None;
-        let result = self.ensure_open(usage).and_then(|()| {
-            asked = (self.cache.clock)();
-            named = request.vault();
-            let wall = crate::current_unix_secs().map_err(|_| Code::Failed)?;
-            let frame = self
-                .client
-                .as_mut()
-                .ok_or(Code::Failed)?
-                .send(usage, request)?;
-            Ok((frame, asked, wall))
-        });
+        result: Result<T>,
+        named: Option<&str>,
+        asked: BootInstant,
+    ) -> Result<T> {
         let mut s = self.slot.lock()?;
         s.last = result.as_ref().err().copied();
         if let Err(e) = result {
@@ -364,7 +355,7 @@ impl<'a> Flight<'a> {
                 if let Some(vault) = named {
                     s.observe(vault, None, asked);
                 } else {
-                    // At open/version the helper found no bound vault.
+                    // Only a named operation can report loss of just one vault.
                     for id in self.slot.envelope.vaults() {
                         s.observe(id, None, asked);
                     }
@@ -380,28 +371,83 @@ impl<'a> Flight<'a> {
         }
         result
     }
-    pub fn version(&mut self, usage: &mut Usage) -> Result<()> {
-        let (frame, asked, _) = self.request(usage, Request::Version)?;
-        let v: wire::Version = wire::parse(&frame)?;
-        if let Err(err) = wire::validate_vaults(&v.vaults, Some(self.slot.envelope.vaults())) {
-            let mut s = self.slot.lock()?;
-            s.last = Some(err);
-            if err == Code::VaultGone {
-                for id in self.slot.envelope.vaults() {
-                    s.observe(id, None, asked);
-                }
-            } else {
-                s.held.clear();
-                s.proofs.clear();
-            }
+    fn send(
+        &mut self,
+        usage: &mut Usage,
+        request: Request<'_>,
+        asked: BootInstant,
+    ) -> Result<Frame> {
+        let named = request.vault();
+        let client = self.client.as_mut().ok_or(Code::Failed)?;
+        if client.expired(asked) {
             self.client = None;
-            return Err(err);
-        }
-        self.slot.observe_all(&v.vaults, asked)?;
-        if (self.cache.clock)().duration_since(asked) >= PROOF {
             return Err(Code::Unreachable);
         }
-        Ok(())
+        client.used = asked;
+        let result = client.send(usage, request);
+        self.record(result, named, asked)
+    }
+    pub fn list(&mut self, usage: &mut Usage, vault: &str) -> Result<(Frame, BootInstant)> {
+        self.ensure_open(usage)?;
+        let asked = (self.cache.clock)();
+        let frame = self.send(usage, Request::List { vault }, asked)?;
+        Ok((frame, asked))
+    }
+    pub fn version(&mut self, usage: &mut Usage) -> Result<()> {
+        if self.ensure_open(usage)? {
+            return Ok(());
+        }
+        let asked = (self.cache.clock)();
+        let frame = self.send(usage, Request::Version, asked)?;
+        let v: wire::Version = wire::parse(&frame)?;
+        if !v.proof {
+            return Err(Code::Failed);
+        }
+        let valid = wire::validate_vaults(&v.vaults, Some(self.slot.envelope.vaults()));
+        self.record(valid, None, asked)?;
+        self.slot.observe_all(&v.vaults, asked)?;
+        self.check_age(asked)
+    }
+    // An echoed version never moves a proof's clock. Discard a mismatched
+    // non-proof and its payload, prove once, then read again under that proof.
+    pub fn with_proof<'b>(
+        &mut self,
+        usage: &mut Usage,
+        vault: &str,
+        request: impl Fn(Option<u64>) -> Request<'b>,
+    ) -> Result<(Frame, u64)> {
+        for attempt in 0..2 {
+            self.refresh(usage, [vault])?;
+            self.ensure_open(usage)?;
+            let asked = (self.cache.clock)();
+            let proven = self
+                .slot
+                .lock()?
+                .fresh(vault, asked)
+                .ok_or(Code::Unreachable)?
+                .ok_or(Code::VaultGone)?;
+            let wall = crate::current_unix_secs().map_err(|_| Code::Failed)?;
+            let frame = self.send(usage, request(Some(proven)), asked)?;
+            let evidence: wire::Evidence = wire::parse(&frame)?;
+            if evidence.proof {
+                self.slot.observe(vault, evidence.content_version, asked)?;
+            } else if evidence.content_version != proven {
+                drop(frame);
+                let mut s = self.slot.lock()?;
+                s.held.retain(|k, _| k.0 != vault);
+                s.proofs.remove(vault);
+                drop(s);
+                if attempt != 0 {
+                    return Err(Code::Failed);
+                }
+                self.version(usage)?;
+                continue;
+            }
+            self.slot
+                .check_fresh(self.cache, vault, evidence.content_version)?;
+            return Ok((frame, wall));
+        }
+        Err(Code::Failed)
     }
     pub fn refresh<'b>(
         &mut self,
@@ -412,8 +458,7 @@ impl<'a> Flight<'a> {
         let stale = {
             let s = self.slot.lock()?;
             let now = (self.cache.clock)();
-            ids.iter()
-                .any(|v| s.proofs.contains_key(*v) && s.fresh(v, now).is_none())
+            ids.iter().any(|v| s.fresh(v, now).is_none())
         };
         if stale {
             if let Err(e) = self.version(usage) {
@@ -450,16 +495,13 @@ impl<'a> Flight<'a> {
                 return Ok(());
             };
             fields.truncate(128);
-            let (frame, asked, _) = self.request(
-                usage,
-                Request::Read {
-                    vault,
-                    item,
-                    fields: &fields,
-                },
-            )?;
+            let (frame, _) = self.with_proof(usage, vault, |proven| Request::Read {
+                vault,
+                item,
+                fields: &fields,
+                proven,
+            })?;
             let reply: wire::Read = wire::parse(&frame)?;
-            self.slot.observe(vault, reply.content_version, asked)?;
             if reply.values.len() != fields.len() {
                 return Err(Code::Failed);
             }
@@ -479,27 +521,42 @@ impl<'a> Flight<'a> {
     }
 }
 
+// A prepared account holds references, never open values. The other
+// accounts may still need network I/O before any field is materialized.
 pub(crate) struct Batch {
     slot: Arc<Slot>,
     versions: HashMap<String, u64>,
-    values: HashMap<Key, Bytes>,
+    keys: std::collections::HashSet<Key>,
 }
 impl Batch {
     pub fn get(&self, vault: &str, item: &str, field: &str) -> Result<Bytes> {
-        self.values
-            .get(&(vault.to_owned(), item.to_owned(), field.to_owned()))
-            .cloned()
-            .ok_or(Code::Failed)
-    }
-    pub fn check(&self, cache: &Cache) -> Result<()> {
+        let key = (vault.to_owned(), item.to_owned(), field.to_owned());
+        if !self.keys.contains(&key) {
+            return Err(Code::Failed);
+        }
         let s = self.slot.lock()?;
-        let now = (cache.clock)();
-        if self
-            .versions
-            .iter()
-            .any(|(id, v)| s.fresh(id, now) != Some(Some(*v)))
-        {
+        if s.proofs.get(vault).and_then(|p| p.0) != self.versions.get(vault).copied() {
             return Err(Code::Unreachable);
+        }
+        s.held.get(&key).ok_or(Code::Unreachable)?.open()
+    }
+
+    // Acquire in source-id order only, and read the clock once *after* the
+    // last lock. No store, grant, network, or registry lock is held here.
+    pub fn check_all(cache: &Cache, batches: &BTreeMap<String, Self>) -> Result<()> {
+        let states = batches
+            .values()
+            .map(|b| b.slot.lock())
+            .collect::<Result<Vec<_>>>()?;
+        let now = (cache.clock)();
+        for (batch, s) in batches.values().zip(states.iter()) {
+            if batch
+                .versions
+                .iter()
+                .any(|(id, v)| s.fresh(id, now) != Some(Some(*v)))
+            {
+                return Err(Code::Unreachable);
+            }
         }
         Ok(())
     }
@@ -519,21 +576,16 @@ impl Cache {
             }
             versions.insert(key.0.clone(), version);
         }
-        let mut values = HashMap::new();
-        for k in keys {
-            values.insert(k.clone(), s.held[k].open()?);
-        }
-        let now = (self.clock)();
-        if versions.keys().any(|v| s.fresh(v, now).is_none()) {
-            return Err(Code::Unreachable);
-        }
         for k in keys {
             s.held.get_mut(k).ok_or(Code::Failed)?.used = now;
+        }
+        if let Some(client) = s.client.as_mut() {
+            client.used = now;
         }
         Ok(Some(Batch {
             slot: slot.clone(),
             versions,
-            values,
+            keys: keys.iter().cloned().collect(),
         }))
     }
     pub(crate) fn batch(
