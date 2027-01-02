@@ -9,8 +9,11 @@ import time
 
 root = Path(sys.argv[1])
 assert os.getcwd() == '/'
-assert not set(os.environ) - {'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy',
-                              'NO_PROXY', 'no_proxy', 'LC_CTYPE'}
+# The macOS /usr/bin/python3 launcher adds its own variables after exec.
+# Test the exact allowlist at Rust's Command boundary, not inside Python.
+assert 'TEST_SOURCE_PARENT' not in os.environ
+os.write(2, b'fake-crash-diagnostic\n')
+assert os.path.samestat(os.fstat(2), os.stat('/dev/null'))
 vault = dict(id='abcdefghijklmnopqrstuvwxyz', title='Example')
 item = dict(id='a'*26, title='Login', category='Login', updated='2027-01-02T12:00:00Z',
             hosts=['example.org','bad/host','host?secret'])
@@ -34,33 +37,57 @@ def answer(req):
     if mode == 'hang:'+op:
         time.sleep(60)
     if mode.startswith(op+':'):
-        return dict(ok=False, code=mode.split(':',1)[1], requests=4, retry_after_secs=9, error=noise)
+        return dict(ok=False, code=mode.split(':',1)[1], requests=4, retry_after_secs=9,
+                    statuses=[403, 429], error=noise)
+    other_version = int((root/'other_version').read_text()) if (root/'other_version').exists() else 7
+    vaults = [dict(vault,content_version=version,active_items=1),
+              dict(id='z'*26,title='Second',content_version=other_version,active_items=2)]
+    if mode == 'gone':
+        vaults = vaults[1:]
+    if mode == 'extra:'+op:
+        # Well-formed, sorted, but not a subset of the authenticated ids.
+        vaults.insert(1, dict(id='b'*26, title='Unbound', content_version=1, active_items=1))
     if op == 'open':
         assert req['token'] == 'ops_synthetic_only'
-        if mode == 'choose' and 'vault' not in req:
-            return dict(ok=False,code='choose_vault',vaults=[vault,dict(id='b'*26,title='Another')])
-        assert req.get('vault',vault['id']) == vault['id']
-        return dict(protocol=1,requests=3,vault=dict(vault,content_version=version,active_items=1),may_write=None)
-    if op == 'list':
-        return dict(content_version=version, entries=[item], title='Example', requests=2)
-    if op == 'item':
-        return dict(item=dict(item, fields=[dict(id='password',title='Login password',type='Concealed',value=noise)]))
+        assert 'vault' not in req
+        if 'vaults' in req:
+            assert req['vaults'] == [vault['id'], 'z'*26]
+            trace('bound')
+        else:
+            trace('discover')
+        return dict(protocol=1,requests=3,vaults=vaults,may_write=None)
     if op == 'version':
-        return dict(content_version=version,active_items=1,title='Example')
-    assert op == 'read' and req['item']==item['id']
+        assert set(req) == {'id','op'}
+        return dict(vaults=vaults)
+    assert req['vault'] in (vault['id'], 'z'*26)
+    if req['vault'] not in [v['id'] for v in vaults]:
+        return dict(ok=False,code='vault_gone')
+    if req['vault'] == 'z'*26:
+        version = other_version
+    if op == 'list':
+        title = next(v['title'] for v in vaults if v['id'] == req['vault'])
+        return dict(content_version=version, entries=[item], title=title, requests=2)
+    if req['item'] != item['id']:
+        return dict(ok=False,code='not_found')
+    if op == 'item':
+        return dict(content_version=version,item=dict(item, version=9, fields=[dict(id='password',title='Login password',type='Concealed',value=noise)]))
+    assert op == 'read' and 1 <= len(set(req['fields'])) == len(req['fields']) <= 128
     values=[]
     for field in req['fields']:
-        if field=='otp':
+        if field == 'duplicate':
+            values.append(dict(field=field,failed=True))
+        elif field=='otp':
             values.append(dict(field=field,type='Totp',code='654321',period=30))
         else:
-            values.append(dict(field=field,type='Concealed',value=base64.b64encode(b'synthetic-field').decode()))
+            value = b'changed' if version == 8 and req['vault'] == 'z'*26 else b'synthetic-field'
+            values.append(dict(field=field,type='Concealed',value=base64.b64encode(value).decode()))
     return dict(values=values,content_version=version,item_version=9,requests=2)
 
 while True:
     prefix=sys.stdin.buffer.read(4)
     if not prefix:
         trace('eof')
-        break
+        os._exit(0)
     size,=struct.unpack('>I',prefix)
     request=json.loads(sys.stdin.buffer.read(size))
     result=dict(id=request['id'], ok=True, requests=1)
@@ -68,3 +95,8 @@ while True:
     body=json.dumps(result).encode()
     sys.stdout.buffer.write(struct.pack('>I',len(body))+body)
     sys.stdout.buffer.flush()
+    if not result['ok'] and (request['op'] == 'open' or
+            result['code'] in ('revoked', 'token_refused', 'too_many_vaults') or
+            (request['op'] == 'version' and result['code'] == 'vault_gone')):
+        trace('ended')
+        os._exit(0)

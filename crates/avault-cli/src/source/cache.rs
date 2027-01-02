@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 const PROOF: Duration = Duration::from_secs(300);
 const IDLE: Duration = Duration::from_secs(900);
-pub(super) type Key = (String, String);
+pub(super) type Key = (String, String, String);
 pub(super) type Bytes = Zeroizing<Vec<u8>>;
 
 struct Held {
@@ -59,7 +59,7 @@ struct State {
     busy: bool,
     client: Option<Client>,
     stop: Option<Stop>,
-    proof: Option<(u64, BootInstant)>,
+    proofs: HashMap<String, (Option<u64>, BootInstant)>,
     last: Option<Code>,
     held: HashMap<Key, Held>,
 }
@@ -70,18 +70,27 @@ impl State {
             self.client = None;
         }
     }
-    fn fresh(&self, now: BootInstant) -> bool {
-        self.proof
-            .is_some_and(|(_, at)| now.duration_since(at) < PROOF)
+    fn fresh(&self, vault: &str, now: BootInstant) -> Option<Option<u64>> {
+        self.proofs
+            .get(vault)
+            .filter(|(_, at)| now.duration_since(*at) < PROOF)
+            .map(|p| p.0)
     }
-    fn observe(&mut self, version: u64, asked: BootInstant) {
-        if self.proof.map(|p| p.0) != Some(version) {
-            self.held.clear();
+    fn observe(&mut self, vault: &str, version: Option<u64>, asked: BootInstant) {
+        if self.proofs.get(vault).and_then(|p| p.0) != version || version.is_none() {
+            self.held.retain(|k, _| k.0 != vault);
         }
-        self.proof = Some((version, asked));
+        self.proofs.insert(vault.to_owned(), (version, asked));
     }
-    fn status(&self, now: BootInstant) -> Value {
-        json!({"content_version":self.proof.map(|p|p.0),"proof_age_secs":self.proof.map(|p|now.duration_since(p.1).as_secs()),"held_values":self.held.len(),"last_code":self.last})
+    fn status(&self, ids: &[String], now: BootInstant) -> Value {
+        let vaults: Vec<_> = ids.iter().map(|id| {
+            let proof = self.proofs.get(id);
+            let version = proof.and_then(|p| p.0);
+            let age = proof.filter(|p| p.0.is_some()).map(|p| now.duration_since(p.1).as_secs());
+            let held = self.held.keys().filter(|k| &k.0 == id).count();
+            json!({"id": id, "content_version": version, "proof_age_secs": age, "held_values": held})
+        }).collect();
+        json!({"vaults":vaults,"last_code":self.last})
     }
 }
 
@@ -115,13 +124,24 @@ impl Slot {
         }
         self.ready.notify_all();
     }
-    pub fn observe(&self, version: u64, asked: BootInstant) -> Result<()> {
-        self.lock()?.observe(version, asked);
+    pub fn observe(&self, vault: &str, version: u64, asked: BootInstant) -> Result<()> {
+        self.lock()?.observe(vault, Some(version), asked);
         Ok(())
     }
-    pub fn check_fresh(&self, cache: &Cache, version: u64) -> Result<()> {
+    pub fn observe_all(&self, vaults: &[wire::VaultInfo], asked: BootInstant) -> Result<()> {
+        let mut s = self.lock()?;
+        for id in self.envelope.vaults() {
+            let version = vaults
+                .iter()
+                .find(|v| &v.id == id)
+                .map(|v| v.content_version);
+            s.observe(id, version, asked);
+        }
+        Ok(())
+    }
+    pub fn check_fresh(&self, cache: &Cache, vault: &str, version: u64) -> Result<()> {
         let s = self.lock()?;
-        if !s.fresh((cache.clock)()) || s.proof.map(|p| p.0) != Some(version) {
+        if s.fresh(vault, (cache.clock)()) != Some(Some(version)) {
             return Err(Code::Unreachable);
         }
         Ok(())
@@ -130,7 +150,7 @@ impl Slot {
         let mut state = self.lock()?;
         let now = (cache.clock)();
         state.expire(now);
-        Ok(state.status(now))
+        Ok(state.status(self.envelope.vaults(), now))
     }
 }
 
@@ -286,18 +306,31 @@ impl<'a> Flight<'a> {
         let token = token(self.master, env)?;
         let mut client = Client::new(self.cache.launcher.launch()?);
         self.slot.lock()?.stop = Some(client.process.stop.clone());
-        let opened = client.open(usage, &token, Some(env.vault())).map_err(|e| {
-            if e == Code::TokenRefused {
-                Code::Revoked
-            } else {
-                e
-            }
-        })?;
-        // Only invalidate here. A replacement client's open must not make a
-        // failed version retry into a fresh proof for the next delivery.
+        let asked = (self.cache.clock)();
+        let opened = client
+            .open(usage, &token, Some(env.vaults()))
+            .map_err(|e| {
+                if e == Code::TokenRefused {
+                    Code::Revoked
+                } else {
+                    e
+                }
+            })?;
+        // An open may invalidate but never refresh old values on a failed
+        // version retry. In particular a partial reopen is not source-wide loss.
         let mut s = self.slot.lock()?;
-        if s.proof.is_some_and(|p| p.0 != opened.vault.content_version) {
-            s.held.clear();
+        for id in env.vaults() {
+            let current = opened
+                .vaults
+                .iter()
+                .find(|v| &v.id == id)
+                .map(|v| v.content_version);
+            if current.is_none() {
+                s.observe(id, None, asked);
+            } else if s.proofs.get(id).and_then(|p| p.0) != current {
+                s.held.retain(|k, _| &k.0 != id);
+                s.proofs.remove(id);
+            }
         }
         drop(s);
         self.client = Some(client);
@@ -308,8 +341,12 @@ impl<'a> Flight<'a> {
         usage: &mut Usage,
         request: Request<'_>,
     ) -> Result<(Frame, BootInstant, u64)> {
+        // Only a named operation can report the loss of just one vault.
+        // An error during open (even on behalf of a read) is not named.
+        let mut named = None;
         let result = self.ensure_open(usage).and_then(|()| {
             let asked = (self.cache.clock)();
+            named = request.vault().map(|vault| (vault, asked));
             let wall = crate::current_unix_secs().map_err(|_| Code::Failed)?;
             let frame = self
                 .client
@@ -321,11 +358,14 @@ impl<'a> Flight<'a> {
         let mut s = self.slot.lock()?;
         s.last = result.as_ref().err().copied();
         if let Err(e) = result {
-            if e.fatal() {
+            if let (Code::VaultGone, Some((vault, asked))) = (e, named) {
+                s.observe(vault, None, asked);
+            } else if e.fatal() || e == Code::VaultGone {
+                // open/version say vault_gone only when none remain.
                 s.held.clear();
-                s.proof = None;
-            }
-            if e.fatal() || matches!(e, Code::Failed | Code::Unreachable) {
+                s.proofs.clear();
+                self.client = None;
+            } else if matches!(e, Code::Failed | Code::Unreachable) {
                 self.client = None;
             }
         }
@@ -334,54 +374,77 @@ impl<'a> Flight<'a> {
     pub fn version(&mut self, usage: &mut Usage) -> Result<()> {
         let (frame, asked, _) = self.request(usage, Request::Version)?;
         let v: wire::Version = wire::parse(&frame)?;
-        self.slot.observe(v.content_version, asked)?;
-        if !self.slot.lock()?.fresh((self.cache.clock)()) {
+        if let Err(err) = wire::validate_vaults(&v.vaults, Some(self.slot.envelope.vaults())) {
+            let mut s = self.slot.lock()?;
+            s.last = Some(err);
+            s.held.clear();
+            s.proofs.clear();
+            self.client = None;
+            return Err(err);
+        }
+        self.slot.observe_all(&v.vaults, asked)?;
+        if (self.cache.clock)().duration_since(asked) >= PROOF {
             return Err(Code::Unreachable);
         }
         Ok(())
     }
-    pub fn refresh(&mut self, usage: &mut Usage) -> Result<()> {
+    pub fn refresh<'b>(
+        &mut self,
+        usage: &mut Usage,
+        vaults: impl IntoIterator<Item = &'b str>,
+    ) -> Result<()> {
+        let ids: Vec<_> = vaults.into_iter().collect();
         let stale = {
             let s = self.slot.lock()?;
-            s.proof.is_some() && !s.fresh((self.cache.clock)())
+            let now = (self.cache.clock)();
+            ids.iter()
+                .any(|v| s.proofs.contains_key(*v) && s.fresh(v, now).is_none())
         };
         if stale {
             if let Err(e) = self.version(usage) {
-                if e.fatal() {
+                if e.fatal() || e == Code::VaultGone {
                     return Err(e);
                 }
                 self.version(usage)?;
             }
         }
+        let s = self.slot.lock()?;
+        if ids
+            .iter()
+            .any(|v| s.fresh(v, (self.cache.clock)()) == Some(None))
+        {
+            return Err(Code::VaultGone);
+        }
         Ok(())
     }
     fn fill(&mut self, usage: &mut Usage, keys: &[Key]) -> Result<()> {
-        self.refresh(usage)?;
+        self.refresh(usage, keys.iter().map(|k| k.0.as_str()))?;
         // A read can itself prove a changed vault. Recompute the missing set
         // after every reply, including earlier items in this very delivery.
         for _ in 0..keys.len() * 2 {
             let missing = {
                 let mut s = self.slot.lock()?;
                 s.expire((self.cache.clock)());
-                let mut groups = BTreeMap::<&str, Vec<&str>>::new();
+                let mut groups = BTreeMap::<(&str, &str), Vec<&str>>::new();
                 for key in keys.iter().filter(|k| !s.held.contains_key(*k)) {
-                    groups.entry(&key.0).or_default().push(&key.1);
+                    groups.entry((&key.0, &key.1)).or_default().push(&key.2);
                 }
                 groups.into_iter().next()
             };
-            let Some((item, mut fields)) = missing else {
+            let Some(((vault, item), mut fields)) = missing else {
                 return Ok(());
             };
             fields.truncate(128);
             let (frame, asked, _) = self.request(
                 usage,
                 Request::Read {
+                    vault,
                     item,
                     fields: &fields,
                 },
             )?;
             let reply: wire::Read = wire::parse(&frame)?;
-            self.slot.observe(reply.content_version, asked)?;
+            self.slot.observe(vault, reply.content_version, asked)?;
             if reply.values.len() != fields.len() {
                 return Err(Code::Failed);
             }
@@ -389,10 +452,10 @@ impl<'a> Flight<'a> {
             for (value, field) in reply.values.iter().zip(fields) {
                 value.check(field, false)?;
                 let held = Held::new(value.value.ok_or(Code::Failed)?, (self.cache.clock)())?;
-                values.push(((item.to_owned(), field.to_owned()), held));
+                values.push(((vault.to_owned(), item.to_owned(), field.to_owned()), held));
             }
             let mut s = self.slot.lock()?;
-            if !s.fresh((self.cache.clock)()) {
+            if s.fresh(vault, (self.cache.clock)()) != Some(Some(reply.content_version)) {
                 return Err(Code::Unreachable);
             }
             s.held.extend(values);
@@ -403,18 +466,27 @@ impl<'a> Flight<'a> {
 
 pub(crate) struct Batch {
     slot: Arc<Slot>,
-    version: u64,
+    versions: HashMap<String, u64>,
     values: HashMap<Key, Bytes>,
 }
 impl Batch {
-    pub fn get(&self, item: &str, field: &str) -> Result<Bytes> {
+    pub fn get(&self, vault: &str, item: &str, field: &str) -> Result<Bytes> {
         self.values
-            .get(&(item.to_owned(), field.to_owned()))
+            .get(&(vault.to_owned(), item.to_owned(), field.to_owned()))
             .cloned()
             .ok_or(Code::Failed)
     }
     pub fn check(&self, cache: &Cache) -> Result<()> {
-        self.slot.check_fresh(cache, self.version)
+        let s = self.slot.lock()?;
+        let now = (cache.clock)();
+        if self
+            .versions
+            .iter()
+            .any(|(id, v)| s.fresh(id, now) != Some(Some(*v)))
+        {
+            return Err(Code::Unreachable);
+        }
+        Ok(())
     }
 }
 impl Cache {
@@ -422,16 +494,22 @@ impl Cache {
         let mut s = slot.lock()?;
         let now = (self.clock)();
         s.expire(now);
-        if !s.fresh(now) || !keys.iter().all(|k| s.held.contains_key(k)) {
-            return Ok(None);
+        let mut versions = HashMap::new();
+        for key in keys {
+            let Some(Some(version)) = s.fresh(&key.0, now) else {
+                return Ok(None);
+            };
+            if !s.held.contains_key(key) {
+                return Ok(None);
+            }
+            versions.insert(key.0.clone(), version);
         }
-        let version = s.proof.ok_or(Code::Failed)?.0;
         let mut values = HashMap::new();
         for k in keys {
             values.insert(k.clone(), s.held[k].open()?);
         }
         let now = (self.clock)();
-        if !s.fresh(now) {
+        if versions.keys().any(|v| s.fresh(v, now).is_none()) {
             return Err(Code::Unreachable);
         }
         for k in keys {
@@ -439,7 +517,7 @@ impl Cache {
         }
         Ok(Some(Batch {
             slot: slot.clone(),
-            version,
+            versions,
             values,
         }))
     }

@@ -26,8 +26,11 @@ pub(crate) enum Code {
     NotFound,
     VaultGone,
     TooLarge,
+    TooManyVaults,
+    // Protocol violation, not a retryable provider failure. Expose no detail.
+    #[serde(rename = "failed")]
+    InvalidVaultSet,
     Failed,
-    ChooseVault,
     HelperUnavailable,
     CannotOpen,
     WrongKind,
@@ -37,7 +40,7 @@ impl Code {
     fn fatal(self) -> bool {
         matches!(
             self,
-            Self::TokenRefused | Self::Revoked | Self::VaultGone | Self::ChooseVault
+            Self::TokenRefused | Self::Revoked | Self::InvalidVaultSet | Self::TooManyVaults
         )
     }
     fn store(err: anyhow::Error) -> Self {
@@ -59,7 +62,7 @@ impl std::error::Error for Code {}
 pub(crate) struct Usage {
     requests: u64,
     retry_after_secs: Option<u64>,
-    vaults: Option<Vec<wire::Vault>>,
+    statuses: Vec<u16>,
     pub active: bool,
     pub source_verb: bool,
 }
@@ -114,13 +117,13 @@ impl Usage {
                     }
                 });
                 let mut v = json!({"ok":false,"error":code,"code":code});
+                if !self.statuses.is_empty() {
+                    v["statuses"] = json!(self.statuses);
+                }
                 if code == Code::Limit {
                     if let Some(secs) = self.retry_after_secs {
                         v["retry_after_secs"] = json!(secs);
                     }
-                }
-                if code == Code::ChooseVault {
-                    v["vaults"] = json!(self.vaults);
                 }
                 v
             }
@@ -144,12 +147,15 @@ enum Verb {
         source_id: String,
         blind_box: BlindBox,
         approval: ApprovalContextInput,
-        vault_id: Option<String>,
     },
     #[serde(rename = "source.list")]
-    List { envelope: SourceEnvelope },
+    List {
+        envelope: SourceEnvelope,
+        vault_id: String,
+    },
     #[serde(rename = "source.item")]
     Item {
+        vault_id: String,
         envelope: SourceEnvelope,
         item_id: String,
     },
@@ -176,8 +182,7 @@ pub(crate) fn dispatch(
             source_id,
             blind_box,
             approval,
-            vault_id,
-        } => connect(agent, usage, source_id, blind_box, approval, vault_id)?,
+        } => connect(agent, usage, source_id, blind_box, approval)?,
         Verb::Forget { source_id } => {
             if !valid_source(&source_id) {
                 return Err(Code::Failed.into());
@@ -192,14 +197,26 @@ pub(crate) fn dispatch(
             }
             slot.status(cache)?
         }
-        Verb::Item { envelope, item_id } => {
+        Verb::Item {
+            envelope,
+            vault_id,
+            item_id,
+        } => {
+            require_bound(&envelope, &vault_id)?;
             if !valid_provider_id(&item_id) {
                 return Err(Code::Failed.into());
             }
             let slot = cache.slot(&agent.master, &envelope)?;
             let mut flight = Flight::begin(cache, &agent.master, &slot)?;
-            let (frame, _, _) = flight.request(usage, Request::Item { item: &item_id })?;
+            let (frame, asked, _) = flight.request(
+                usage,
+                Request::Item {
+                    vault: &vault_id,
+                    item: &item_id,
+                },
+            )?;
             let reply: wire::ItemReply = wire::parse(&frame)?;
+            slot.observe(&vault_id, reply.content_version, asked)?;
             if reply.item.id != item_id || reply.item.fields.iter().any(|f| !valid_field(&f.id)) {
                 return Err(Code::Failed.into());
             }
@@ -208,14 +225,15 @@ pub(crate) fn dispatch(
             }
             json!({"fields":reply.item.fields})
         }
-        Verb::List { envelope } => {
+        Verb::List { envelope, vault_id } => {
+            require_bound(&envelope, &vault_id)?;
             let slot = cache.slot(&agent.master, &envelope)?;
             let mut flight = Flight::begin(cache, &agent.master, &slot)?;
-            let (frame, asked, _) = flight.request(usage, Request::List)?;
+            let (frame, asked, _) = flight.request(usage, Request::List { vault: &vault_id })?;
             let mut list: wire::List = wire::parse(&frame)?;
-            slot.observe(list.content_version, asked)?;
+            slot.observe(&vault_id, list.content_version, asked)?;
             list.validate()?;
-            json!({"content_version":list.content_version,"entries":list.entries})
+            json!({"title":list.title,"content_version":list.content_version,"entries":list.entries})
         }
     };
     crate::agent_ok(result)
@@ -227,10 +245,9 @@ fn connect(
     id: String,
     blind_box: BlindBox,
     approval: ApprovalContextInput,
-    vault: Option<String>,
 ) -> Result<Value> {
     let cache = &agent.sources;
-    if !valid_source(&id) || vault.as_deref().is_some_and(|v| !valid_provider_id(v)) {
+    if !valid_source(&id) {
         return Err(Code::Failed);
     }
     let approval = crate::parse_approval_context(&approval).map_err(|_| Code::Failed)?;
@@ -265,21 +282,20 @@ fn connect(
         r.connecting.insert(id.clone(), client.process.stop.clone());
     }
     let result: Result<_> = (|| {
-        let opened = client.open(usage, &token, vault.as_deref())?;
+        let asked = (cache.clock)();
+        let opened = client.open(usage, &token, None)?;
+        let ids: Vec<_> = opened.vaults.iter().map(|v| v.id.clone()).collect();
         let envelope = SourceEnvelope::seal(
             agent.master.get_for(true).map_err(Code::store)?.as_bytes(),
             &id,
-            &opened.vault.id,
+            &ids,
             &token,
         )
         .map_err(|_| Code::Failed)?;
         drop(token);
-        let asked = (cache.clock)();
-        let mut list: wire::List = wire::parse(&client.send(usage, Request::List)?)?;
-        list.validate()?;
-        let result = json!({"source_id":id,"vault":{"id":opened.vault.id,"title":opened.vault.title},"may_write":opened.may_write,"envelope":envelope,"content_version":list.content_version,"entries":list.entries});
+        let result = json!({"source_id":id,"envelope":envelope,"may_write":opened.may_write,"vaults":opened.vaults});
         let slot = Arc::new(Slot::new(envelope));
-        slot.observe(list.content_version, asked)?;
+        slot.observe_all(&opened.vaults, asked)?;
         Ok((slot, result))
     })();
     let mut r = cache.registry()?;
@@ -306,6 +322,13 @@ fn connect(
     Ok(result)
 }
 
+pub(crate) fn require_bound(env: &SourceEnvelope, vault: &str) -> Result<()> {
+    if !valid_provider_id(vault) || !env.vaults().iter().any(|v| v == vault) {
+        return Err(Code::WrongKind);
+    }
+    Ok(())
+}
+
 pub(crate) fn valid_field(field: &str) -> bool {
     (1..=128).contains(&field.len()) && !field.chars().any(char::is_control)
 }
@@ -314,10 +337,12 @@ pub(crate) fn totp(
     agent: &AgentShared,
     usage: &mut Usage,
     env: &SourceEnvelope,
+    vault: &str,
     item: &str,
     field: &str,
     min: Option<u64>,
 ) -> Result<TotpOutput> {
+    require_bound(env, vault)?;
     if !valid_provider_id(item) || !valid_field(field) {
         return Err(Code::Failed);
     }
@@ -325,16 +350,17 @@ pub(crate) fn totp(
     let slot = cache.slot(&agent.master, env)?;
     for attempt in 0..2 {
         let mut flight = Flight::begin(cache, &agent.master, &slot)?;
-        flight.refresh(usage)?;
+        flight.refresh(usage, [vault])?;
         let (frame, asked, before) = flight.request(
             usage,
             Request::Read {
+                vault,
                 item,
                 fields: &[field],
             },
         )?;
         let reply: wire::Read = wire::parse(&frame)?;
-        slot.observe(reply.content_version, asked)?;
+        slot.observe(vault, reply.content_version, asked)?;
         let [value] = reply.values.as_slice() else {
             return Err(Code::Failed);
         };
@@ -357,7 +383,7 @@ pub(crate) fn totp(
             return Err(Code::Failed);
         }
         if now.as_secs() < end && end - now.as_secs() >= min {
-            slot.check_fresh(cache, reply.content_version)?;
+            slot.check_fresh(cache, vault, reply.content_version)?;
             return Ok(TotpOutput {
                 code: code.into(),
                 period,

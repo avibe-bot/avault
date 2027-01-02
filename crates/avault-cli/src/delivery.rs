@@ -27,11 +27,13 @@ impl Delivery {
                 },
                 Material::Source {
                     source_envelope,
+                    vault_id,
                     item_id,
                     field_id,
                     ..
                 } => {
                     usage.active = true;
+                    source::require_bound(source_envelope, vault_id)?;
                     if envelope
                         .replace(source_envelope.as_ref())
                         .is_some_and(|prev| prev != source_envelope.as_ref())
@@ -43,7 +45,7 @@ impl Delivery {
                     {
                         bail!("invalid source reference");
                     }
-                    refs.insert((item_id.clone(), field_id.clone()));
+                    refs.insert((vault_id.clone(), item_id.clone(), field_id.clone()));
                 }
             }
         }
@@ -135,11 +137,14 @@ impl Keys<'_> {
                 self.grant.context("grant is missing or expired")?,
             ),
             Material::Source {
-                item_id, field_id, ..
+                vault_id,
+                item_id,
+                field_id,
+                ..
             } => Ok(self
                 .batch
                 .context("missing source")?
-                .get(item_id, field_id)?),
+                .get(vault_id, item_id, field_id)?),
         }
     }
 }

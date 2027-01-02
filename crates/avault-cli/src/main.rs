@@ -1174,6 +1174,7 @@ enum Material {
         #[serde(rename = "tier")]
         _tier: SourceTier,
         source_envelope: Box<avault_core::external_source::SourceEnvelope>,
+        vault_id: String,
         item_id: String,
         field_id: String,
     },
@@ -5386,6 +5387,7 @@ fn handle_agent_frame_inner(
             validate_totp_min_ttl(min_ttl_secs, None)?;
             if let Material::Source {
                 source_envelope,
+                vault_id,
                 item_id,
                 field_id,
                 ..
@@ -5396,6 +5398,7 @@ fn handle_agent_frame_inner(
                     agent,
                     usage,
                     source_envelope,
+                    vault_id,
                     item_id,
                     field_id,
                     min_ttl_secs,

@@ -354,17 +354,20 @@ record cannot make `system unseal` open it. A User Vault reader also rejects an 
 
 ### 10.1a External sources: a machine-rooted token, never a deliverable credential
 
-A 1Password service account token opens an entire vault. Avibe stores an opaque
+A 1Password service account token opens one or more vaults. Avibe stores an opaque
 **source envelope** and metadata, not a mirror of its fields. The browser seals
 the token to the resident agent's `pubkey`. The agent checks the home-issued
-approval, opens the blind box, asks the pinned helper to open the vault and seals
-the token for that vault only. No verb returns the token, not even `system
+approval, opens the blind box, asks the pinned helper which vaults are shared
+and binds the token to **all** of them. No verb returns the token, not even `system
 unseal`, `rebox`, or delivery. No generic `seal` box opens as a connection or
 vice versa. Provider `onepassword`, source `[0-9a-f]{32}` (128 random bits from
-the page), vault `[a-z0-9]{26}`. The envelope has exactly these fields:
+the page), vault ids `[a-z0-9]{26}`. `vaults` is a strictly ascending array of
+1–64 ids: reject duplicates, empty lists and unsorted input at decode, before
+loading a store key or attempting AEAD. Never normalize. The envelope has
+exactly these fields:
 
 ```json
-{"v":1,"domain":"external-source","provider":"onepassword","scheme":"machine-aesgcm-v1","source":"00112233445566778899aabbccddeeff","vault":"abcdefghijklmnopqrstuvwxyz","ciphertext":"…","nonce":"…","wrap_meta":"…"}
+{"v":1,"domain":"external-source","provider":"onepassword","scheme":"machine-aesgcm-v1","source":"00112233445566778899aabbccddeeff","vaults":["abcdefghijklmnopqrstuvwxyz","zzzzzzzzzzzzzzzzzzzzzzzzzz"],"ciphertext":"…","nonce":"…","wrap_meta":"…"}
 ```
 
 Both layers use §10.1's DEK, nonce and `wrap_meta` conventions, including a
@@ -372,7 +375,7 @@ strict v1 metadata string. After checking every component, both authenticate
 the **same** UTF-8 JSON (sorted keys, no whitespace or trailing newline):
 
 ```json
-{"domain":"avault:external-source:aad:v1","provider":"onepassword","scheme":"machine-aesgcm-v1","source":"00112233445566778899aabbccddeeff","vault":"abcdefghijklmnopqrstuvwxyz","version":1}
+{"domain":"avault:external-source:aad:v1","provider":"onepassword","scheme":"machine-aesgcm-v1","source":"00112233445566778899aabbccddeeff","vaults":["abcdefghijklmnopqrstuvwxyz","zzzzzzzzzzzzzzzzzzzzzzzzzz"],"version":1}
 ```
 
 No AAD fallback. Adding, removing or changing outer tags cannot move either
@@ -725,7 +728,7 @@ For **User Vault** there is no `decrypt → plaintext` verb. A user value may be
 
 Phase A implements the core blind-box opener, standard Ed25519/Solana keypair generation/import, and one-shot CLI verbs. Phase B adds the resident agent transport plus `grant` / `release`: cache a grant's DEK-set for a TTL so repeated uses in-window skip re-unlock. Signing is chain-agnostic: callers provide the exact 32-byte digest/sighash for secp256k1, or exact serialized message bytes for Ed25519; protected Ed25519/Solana signing is rejected until a trusted transaction context exists.
 
-`verify` is the one verb that handles no secret: its inputs and its output are public,
+`verify` and `source helper` are keyless. For `verify`, its inputs and its output are public,
 and it never reaches a store (Public signature verification, below).
 
 ### Phase A blind-box and signing schemas
@@ -1187,7 +1190,7 @@ index's public key, hashes the index payload it downloaded, and asks avault whet
 publisher's signature matches, so Avibe needs no crypto stack of its own. The Avibe side
 of this contract is `avibe/docs/plans/model-hub-engine-channel.md`.
 
-It is the only keyless verb. Every input is public and the output is one boolean, so the
+This verb is keyless. Every input is public and the output is one boolean, so the
 custody invariant is untouched: nothing secret goes in, and nothing secret can come out.
 
 - **No store.** `verify` never selects, unlocks, creates, or reads a master-key store: no
@@ -1534,21 +1537,24 @@ otherwise `too_large`. Example frames (replace placeholders with §10.1a's
 envelope, the normal blind box and actual metadata):
 
 ```json
-{"type":"source.connect","source_id":"…","blind_box":{},"approval":{"nonce":"…","expires_at_unix":1800000300},"vault_id":"…"}
-{"ok":true,"requests":5,"result":{"source_id":"…","envelope":{},"vault":{"id":"…","title":"Example"},"may_write":null,"content_version":14,"entries":[]}}
-{"ok":false,"requests":2,"code":"choose_vault","error":"choose_vault","vaults":[{"id":"…","title":"One"},{"id":"…","title":"Two"}]}
-{"type":"source.list","envelope":{}}
-{"ok":true,"requests":5,"result":{"content_version":14,"entries":[{"id":"…","title":"Example","category":"Login","hosts":["example.org"],"updated":"2027-01-02T05:16:15Z"}]}}
-{"type":"source.item","envelope":{},"item_id":"…"}
+{"type":"source.connect","source_id":"…","blind_box":{},"approval":{"nonce":"…","expires_at_unix":1800000300}}
+{"ok":true,"requests":3,"result":{"source_id":"…","envelope":{},"may_write":null,"vaults":[{"id":"…","title":"Example","content_version":14,"active_items":3}]}}
+{"type":"source.list","envelope":{},"vault_id":"…"}
+{"ok":true,"requests":5,"result":{"content_version":14,"title":"Example","entries":[{"id":"…","title":"Example","category":"Login","hosts":["example.org"],"updated":"2027-01-02T05:16:15Z"}]}}
+{"type":"source.item","envelope":{},"vault_id":"…","item_id":"…"}
 {"ok":true,"requests":4,"result":{"fields":[{"id":"password","title":"Password","section":"Credentials","type":"Concealed","empty":false}]}}
 {"type":"source.status","envelope":{},"probe":false}
-{"ok":true,"requests":0,"result":{"proof_age_secs":18,"content_version":14,"held_values":1,"last_code":null}}
+{"ok":true,"requests":0,"result":{"last_code":null,"vaults":[{"id":"…","proof_age_secs":18,"content_version":14,"held_values":1}]}}
 {"type":"source.forget","source_id":"…"}
 {"ok":true,"requests":0,"result":{"forgotten":true}}
 ```
 
-- `vault_id` is optional. Several vaults and none named: **no envelope**;
-  retry with the same box and chosen id. Approval nonce is 16–128 bytes,
+- Connect accepts no vault selection and returns no entries. No vault means
+  `vault_gone`; more than 64 means `too_many_vaults`. All later opens are bound
+  to the exact envelope list. An unbound id in an `open` or `version` answer
+  fails closed (`failed`, end the helper, drop proofs and held values). A
+  `vault_id` outside the list fails `wrong_kind` before contacting the helper.
+  Approval nonce is 16–128 bytes,
   standard base64. Require `now < expires_at_unix <= now + 300` and consume
   on success. `may_write` may be unknown (null); no write is attempted.
 - Lists read no fields, only active entries (at most 5,000). Only validated
@@ -1559,15 +1565,20 @@ envelope, the normal blind box and actual metadata):
   requires the full authentic envelope, never just the source id.
 - Fixed error codes: `unreachable`, `token_refused` (connect), `revoked`
   (including refusal of a stored token), `vault_gone`, `limit` (optional
-  `retry_after_secs`), `not_found`, `too_large`, `failed`, `choose_vault`,
+  `retry_after_secs`), `not_found`, `too_large`, `too_many_vaults`, `failed`,
   `helper_unavailable`, `cannot_open` (including a different machine),
-  `wrong_kind` and the existing Keychain authorization code. No SDK text.
+  `wrong_kind` and the existing Keychain authorization code. Optional `statuses`
+  carries the helper's last failing exchange's HTTP status numbers (up to
+  eight), not SDK text. `token_refused` and `revoked` mean 1Password no longer
+  accepts this access, **not** proof that the owner withdrew it. An unsupported
+  SDK or a frozen account could have the same effect. End the helper and drop
+  held values, never request deletion of the envelope or the entry list.
 
 On `deliver.run`/`deliver.inject` replace any `secrets` element, on
 `deliver.fetch` its `auth`, or on `totp` the equivalent top-level fields, with:
 
 ```json
-{"name":"LOGIN.password","tier":"source","source_envelope":{},"item_id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","field_id":"password"}
+{"name":"LOGIN.password","tier":"source","source_envelope":{},"vault_id":"abcdefghijklmnopqrstuvwxyz","item_id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","field_id":"password"}
 ```
 
 Keep `env`, `key`, request spec or `min_ttl_secs` as appropriate. No local
@@ -1580,18 +1591,22 @@ remaining TTL again at return and ask once more on a crossing or insufficient
 TTL, waiting for the next window if needed. Never cache codes. One-shot
 source delivery fails `agent_required` (stderr, exit 70); no fallback.
 
-`grant_id` is required if any input is Protected. Resolve sources **before**
+`grant_id` is required if any input is Protected; when supplied it must be live. Resolve sources **before**
 taking a grant snapshot or local delivery keys. A separate per-source flight
 coalesces misses without holding state, grant or master locks over network I/O.
 Hold each value sealed under its own random key in a dedicated locked page.
 Use only under a proof younger than 300 seconds from the time **asked** on
 `BootInstant`, including sleep. Recheck at handover. Prove on demand when
 stale, one retry on transient failure, never in the background. The vault
-version proven **before** the read is authoritative; any change discards the
-whole set, never compare entry timestamps. Idle values expire independently
+version proven **before** the read is authoritative. A single version request
+renews proofs for all shared vaults at the same instant. `read`, `list` and
+`item` renew only their named vault. A changed vault drops **only its own**
+values, keyed by `(vault, item, field)`; never compare entry timestamps. A
+missing bound vault loses its values and returns `vault_gone`, while the
+others remain usable. Idle values expire independently
 after 900 seconds (checked at use and during listener maintenance). The agent
 idle option expires grants and the store master, not the agent process or this
-cache. Refusal, revocation, vault loss, forget and shutdown clear all held
+cache. Refusal, revocation, loss of all vaults, forget and shutdown clear all held
 values of the source and end the helper.
 
 ### System credential transport

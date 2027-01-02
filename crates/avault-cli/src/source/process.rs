@@ -185,6 +185,10 @@ fn start(mut cmd: Command) -> io::Result<Child> {
             cmd.env(name, v);
         }
     }
+    #[cfg(test)]
+    assert!(cmd.get_envs().all(|(name, _)| PROXIES
+        .iter()
+        .any(|allowed| name == std::ffi::OsStr::new(allowed))));
     cmd.spawn()
 }
 

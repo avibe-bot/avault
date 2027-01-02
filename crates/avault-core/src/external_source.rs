@@ -1,4 +1,4 @@
-//! A service account token opens a whole vault. Neither a User Vault envelope nor
+//! A service account token opens one or more vaults. Neither a User Vault envelope nor
 //! a runtime credential can stand in for this envelope, even after retagging.
 
 use crate::{
@@ -28,12 +28,28 @@ pub fn valid_provider_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
 }
 
-fn aad(source: &str, vault: &str) -> anyhow::Result<Vec<u8>> {
+fn valid_vaults(vaults: &[String]) -> bool {
+    (1..=64).contains(&vaults.len())
+        && vaults.iter().all(|v| valid_provider_id(v))
+        && vaults.windows(2).all(|p| p[0] < p[1])
+}
+
+// Reject noncanonical wire input before callers can even request a store key.
+fn deserialize_vaults<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let vaults = Vec::<String>::deserialize(d)?;
+    if !valid_vaults(&vaults) {
+        return Err(serde::de::Error::custom("invalid source vaults"));
+    }
+    Ok(vaults)
+}
+
+fn aad(source: &str, vaults: &[String]) -> anyhow::Result<Vec<u8>> {
     ensure!(
-        valid_source(source) && valid_provider_id(vault),
+        valid_source(source) && valid_vaults(vaults),
         "invalid source identity"
     );
-    Ok(format!(r#"{{"domain":"avault:external-source:aad:v1","provider":"{PROVIDER}","scheme":"{WRAP_SCHEME}","source":"{source}","vault":"{vault}","version":{WRAP_META_VERSION}}}"#).into_bytes())
+    let vaults = serde_json::to_string(vaults)?;
+    Ok(format!(r#"{{"domain":"avault:external-source:aad:v1","provider":"{PROVIDER}","scheme":"{WRAP_SCHEME}","source":"{source}","vaults":{vaults},"version":{WRAP_META_VERSION}}}"#).into_bytes())
 }
 
 /// An opaque source capability. Match the entire authenticated envelope on reuse, not just its id.
@@ -45,7 +61,8 @@ pub struct SourceEnvelope {
     provider: String,
     scheme: String,
     source: String,
-    vault: String,
+    #[serde(deserialize_with = "deserialize_vaults")]
+    vaults: Vec<String>,
     ciphertext: String,
     nonce: String,
     wrap_meta: String,
@@ -65,19 +82,19 @@ impl SourceEnvelope {
     pub fn source(&self) -> &str {
         &self.source
     }
-    /// Vault identifier; not authoritative until open succeeds.
-    pub fn vault(&self) -> &str {
-        &self.vault
+    /// Canonical vault identifiers; not authoritative until open succeeds.
+    pub fn vaults(&self) -> &[String] {
+        &self.vaults
     }
 
-    /// Authenticate the provider, source and chosen vault in both layers.
+    /// Authenticate the provider, source and complete vault set in both layers.
     pub fn seal(
         master: &[u8; KEY_BYTES],
         source: &str,
-        vault: &str,
+        vaults: &[String],
         token: &[u8],
     ) -> anyhow::Result<Self> {
-        let aad = aad(source, vault)?;
+        let aad = aad(source, vaults)?;
         ensure!(!token.is_empty(), "empty token");
         let sealed = seal_with_aads(master, token, WRAP_SCHEME, &aad, &aad)?;
         Ok(Self {
@@ -86,7 +103,7 @@ impl SourceEnvelope {
             provider: PROVIDER.into(),
             scheme: WRAP_SCHEME.into(),
             source: source.into(),
-            vault: vault.into(),
+            vaults: vaults.to_vec(),
             ciphertext: sealed.ciphertext,
             nonce: sealed.nonce,
             wrap_meta: sealed.wrap_meta,
@@ -102,7 +119,7 @@ impl SourceEnvelope {
                 && self.scheme == WRAP_SCHEME,
             "invalid source envelope"
         );
-        let aad = aad(&self.source, &self.vault)?;
+        let aad = aad(&self.source, &self.vaults)?;
         let meta: Wrap = serde_json::from_str(&self.wrap_meta)
             .map_err(|_| anyhow::anyhow!("invalid source wrap"))?;
         ensure!(
@@ -134,14 +151,14 @@ mod tests {
         let v = &fixture["source"];
         let key = std::array::from_fn(|i| i as u8);
         let env: SourceEnvelope = serde_json::from_value(v["envelope"].clone()).unwrap();
-        let bytes = aad(env.source(), env.vault()).unwrap();
+        let bytes = aad(env.source(), env.vaults()).unwrap();
         assert_eq!(v["aad_hex"], hex::encode(&bytes));
         assert_eq!(v["aad_utf8"], std::str::from_utf8(&bytes).unwrap());
         let plain = env.open(&key).unwrap();
         assert_eq!(hex::encode(&*plain), v["plaintext_hex"]);
         assert!(env.open(&[1; 32]).is_err());
         assert!(
-            SourceEnvelope::seal(&key, env.source(), env.vault(), &plain)
+            SourceEnvelope::seal(&key, env.source(), env.vaults(), &plain)
                 .unwrap()
                 .open(&key)
                 .is_ok()
@@ -151,7 +168,7 @@ mod tests {
             ("provider", json!("other")),
             ("v", json!(2)),
             ("source", json!("a".repeat(32))),
-            ("vault", json!("z".repeat(26))),
+            ("vaults", json!(["z".repeat(26)])),
             ("scheme", json!("other")),
         ] {
             let mut bad = v["envelope"].clone();
@@ -161,8 +178,30 @@ mod tests {
                 .open(&key)
                 .is_err());
         }
-        assert!(aad(&"A".repeat(32), env.vault()).is_err());
-        assert!(aad(env.source(), &"\"".repeat(26)).is_err());
+        assert!(aad(&"A".repeat(32), env.vaults()).is_err());
+        assert!(aad(env.source(), &["\"".repeat(26)]).is_err());
+        let single: SourceEnvelope =
+            serde_json::from_value(fixture["single"]["envelope"].clone()).unwrap();
+        assert!(single.open(&key).unwrap() == plain);
+        // These three fixtures have valid tags for their own AAD. Refuse
+        // their form at decode, before a key or any AEAD operation is needed.
+        for case in ["reject_unsorted", "reject_duplicate", "reject_empty"] {
+            assert!(
+                serde_json::from_value::<SourceEnvelope>(fixture[case]["envelope"].clone())
+                    .is_err(),
+                "{case}"
+            );
+        }
+        for case in ["reject_added", "reject_removed"] {
+            let bad: SourceEnvelope =
+                serde_json::from_value(fixture[case]["envelope"].clone()).unwrap();
+            assert!(bad.open(&key).is_err(), "{case}");
+        }
+        assert!(aad(env.source(), &[]).is_err());
+        assert!(aad(env.source(), &["z".repeat(26), "z".repeat(26)]).is_err());
+        let ids: Vec<_> = (0..65).map(|i| format!("{i:026}")).collect();
+        assert!(aad(env.source(), &ids[..64]).is_ok());
+        assert!(aad(env.source(), &ids).is_err());
         assert!(serde_json::from_value::<Sealed>(v["envelope"].clone()).is_err());
         assert!(serde_json::from_value::<SystemSecretEnvelope>(v["envelope"].clone()).is_err());
         let raw =

@@ -14,43 +14,70 @@ pub(super) enum Request<'a> {
     Open {
         token: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        vault: Option<&'a str>,
+        vaults: Option<&'a [String]>,
     },
     Version,
-    List,
+    List {
+        vault: &'a str,
+    },
     Item {
+        vault: &'a str,
         item: &'a str,
     },
     Read {
+        vault: &'a str,
         item: &'a str,
         fields: &'a [&'a str],
     },
 }
 
-#[derive(Deserialize, Serialize)]
-pub(super) struct Vault {
-    pub id: String,
-    pub title: String,
+impl<'a> Request<'a> {
+    pub fn vault(&self) -> Option<&'a str> {
+        match self {
+            Self::List { vault } | Self::Item { vault, .. } | Self::Read { vault, .. } => {
+                Some(vault)
+            }
+            _ => None,
+        }
+    }
 }
 #[derive(Deserialize)]
 pub(super) struct Opened {
     pub protocol: u64,
-    pub vault: VaultInfo,
+    pub vaults: Vec<VaultInfo>,
     pub may_write: Option<bool>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct VaultInfo {
     pub id: String,
     pub title: String,
     pub content_version: u64,
+    pub active_items: u64,
+}
+pub(super) fn validate_vaults(vaults: &[VaultInfo], bound: Option<&[String]>) -> Result<()> {
+    if bound.is_none() && vaults.len() > 64 {
+        return Err(Code::TooManyVaults);
+    }
+    if vaults.windows(2).any(|p| p[0].id >= p[1].id)
+        || vaults
+            .iter()
+            .any(|v| !valid_provider_id(&v.id) || bound.is_some_and(|ids| !ids.contains(&v.id)))
+    {
+        return Err(Code::InvalidVaultSet);
+    }
+    if vaults.is_empty() {
+        return Err(Code::VaultGone);
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 pub(super) struct Version {
-    pub content_version: u64,
+    pub vaults: Vec<VaultInfo>,
 }
 #[derive(Deserialize)]
 pub(super) struct List {
     pub content_version: u64,
+    pub title: String,
     pub entries: Vec<Entry>,
 }
 #[derive(Deserialize, Serialize)]
@@ -64,6 +91,7 @@ pub(super) struct Entry {
 }
 #[derive(Deserialize)]
 pub(super) struct ItemReply {
+    pub content_version: u64,
     pub item: Item,
 }
 #[derive(Deserialize)]
@@ -153,7 +181,8 @@ struct Header<'a> {
     requests: u32,
     code: Option<&'a str>,
     retry_after_secs: Option<u64>,
-    vaults: Option<Vec<Vault>>,
+    #[serde(default)]
+    statuses: Vec<u16>,
 }
 #[derive(Serialize)]
 struct Message<'a> {
@@ -176,7 +205,6 @@ impl Client {
     }
     pub fn send(&mut self, usage: &mut Usage, request: Request<'_>) -> Result<Frame> {
         let open = matches!(request, Request::Open { .. });
-        let choosing = matches!(request, Request::Open { vault: None, .. });
         self.id += 1;
         // Preallocate the maximum so a token is never copied by Vec growth.
         let mut frame = Zeroizing::new(Vec::with_capacity(MAX_REQUEST));
@@ -192,6 +220,7 @@ impl Client {
             return Err(Code::TooLarge);
         }
         usage.retry_after_secs = None;
+        usage.statuses.clear();
         // Charge one unknown request if no usable count comes back (including timeout).
         usage.requests += 1;
         let reply = self.process.call(frame, open)?;
@@ -203,6 +232,14 @@ impl Client {
         if h.ok && h.code.is_none() {
             return Ok(reply);
         }
+        // The only diagnostic allowed through is a bounded list of HTTP
+        // statuses from the failed exchange, never SDK or provider text.
+        usage.statuses = h
+            .statuses
+            .into_iter()
+            .filter(|s| (100..=599).contains(s) && !(200..300).contains(s))
+            .take(8)
+            .collect();
         Err(match h.code {
             Some("unreachable") => Code::Unreachable,
             Some("token_refused") => Code::TokenRefused,
@@ -214,19 +251,17 @@ impl Client {
             }
             Some("not_found") => Code::NotFound,
             Some("too_large") => Code::TooLarge,
-            Some("choose_vault") if choosing => {
-                let vaults = h.vaults.ok_or(Code::Failed)?;
-                if vaults.len() < 2 || vaults.iter().any(|v| !valid_provider_id(&v.id)) {
-                    return Err(Code::Failed);
-                }
-                usage.vaults = Some(vaults);
-                Code::ChooseVault
-            }
+            Some("too_many_vaults") => Code::TooManyVaults,
             _ => Code::Failed,
         })
     }
 
-    pub fn open(&mut self, usage: &mut Usage, token: &[u8], vault: Option<&str>) -> Result<Opened> {
+    pub fn open(
+        &mut self,
+        usage: &mut Usage,
+        token: &[u8],
+        vaults: Option<&[String]>,
+    ) -> Result<Opened> {
         let token = std::str::from_utf8(token).map_err(|_| Code::TokenRefused)?;
         if !token.starts_with("ops_")
             || token.len() > 16384
@@ -234,14 +269,12 @@ impl Client {
         {
             return Err(Code::TokenRefused);
         }
-        let reply = self.send(usage, Request::Open { token, vault })?;
+        let reply = self.send(usage, Request::Open { token, vaults })?;
         let opened: Opened = parse(&reply)?;
-        if opened.protocol != 1
-            || !valid_provider_id(&opened.vault.id)
-            || vault.is_some_and(|id| id != opened.vault.id)
-        {
+        if opened.protocol != 1 {
             return Err(Code::Failed);
         }
+        validate_vaults(&opened.vaults, vaults)?;
         Ok(opened)
     }
 }
