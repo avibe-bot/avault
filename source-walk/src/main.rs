@@ -40,6 +40,30 @@ fn safe_arg(arg: &[u8]) -> bool {
             .any(|w| w.eq_ignore_ascii_case(b"OP_SERVICE_ACCOUNT_TOKEN"))
 }
 
+// The only ambient inputs allowed are the six proxy variables used by avault.
+// No userinfo, query, path, opaque credentials or DNS name for the relay.
+fn proxy(name: &str, value: &str) -> bool {
+    if !value.is_empty() && !safe_arg(value.as_bytes()) {
+        return false;
+    }
+    match name {
+        "NO_PROXY" | "no_proxy" => value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".,:-_[]/".contains(&b)),
+        "HTTPS_PROXY" | "https_proxy" | "HTTP_PROXY" | "http_proxy" => {
+            let address = value
+                .strip_prefix("http://")
+                .unwrap_or(value)
+                .trim_end_matches('/');
+            value.is_empty()
+                || address
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|a| a.port() != 0 && a.ip().is_loopback())
+        }
+        _ => false,
+    }
+}
+
 // One allocation, never grown, moved into this function. No buffered stdin or String copy.
 const MAX: usize = 8192;
 fn connect_frame(public: &str, mut line: Zeroizing<Vec<u8>>, used: usize) -> Result<Value> {
@@ -195,6 +219,20 @@ mod tests {
         let sealed = serde_json::from_value(v["blind_box"].clone()).unwrap();
         assert!(kp.open(&sealed, &ctx).is_ok());
         assert!(kp.open(&sealed, &BlindBoxContext::seal("other")).is_err());
+    }
+    #[test]
+    fn proxy_only() {
+        for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            assert!(proxy(key, "http://127.0.0.1:8000"));
+            assert!(!proxy(key, "http://user@127.0.0.1:8000"));
+            assert!(!proxy(key, "http://192.0.2.1:8000"));
+        }
+        for key in ["NO_PROXY", "no_proxy"] {
+            assert!(proxy(key, "127.0.0.1,::1"));
+            assert!(!proxy(key, "ops_"));
+        }
+        assert!(!proxy("OP_SERVICE_ACCOUNT_TOKEN", ""));
+        assert!(!proxy("OTHER", ""));
     }
     #[test]
     fn output_is_closed() {

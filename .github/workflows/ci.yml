@@ -230,7 +230,8 @@ jobs:
           tar -C "$RUNNER_TEMP/unpacked" -xzf "$RUNNER_TEMP/avault-linux-x64.tar.gz"
           build-support/check-packed-helper.sh "$RUNNER_TEMP/unpacked"
           build-support/op-helper-smoke.py "$RUNNER_TEMP/unpacked/$OP_HELPER_FILE"
-          cargo build --locked --release --manifest-path source-walk/Cargo.toml
+          # The test merge can bump the local core's version. Use the already fetched crates only.
+          cargo build --offline --release --manifest-path source-walk/Cargo.toml
           cp source-walk/target/release/source-walk "$RUNNER_TEMP/unpacked/source-walk"
 
       - name: A helper that is not the one built in fails the check

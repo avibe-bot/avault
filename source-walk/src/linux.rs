@@ -98,8 +98,17 @@ pub(super) fn run() -> Result<()> {
     if args.len() == 2 && args[1] == "--length" {
         return length_child();
     }
-    // Stronger than filtering token-like variables: the parent must start empty.
-    ensure!(args.len() == 6 && env::vars_os().next().is_none());
+    ensure!(args.len() == 6);
+    let proxies: Vec<_> = env::vars_os().collect();
+    for (key, value) in &proxies {
+        ensure!(proxy(
+            key.to_str().context("key")?,
+            value.to_str().context("proxy")?
+        ));
+    }
+    ensure!(proxies
+        .iter()
+        .any(|(k, v)| k == "HTTPS_PROXY" && !v.is_empty()));
     ensure!(fs::read_link("/proc/self/fd/0")?
         .as_os_str()
         .as_bytes()
@@ -119,7 +128,7 @@ pub(super) fn run() -> Result<()> {
     let trace = File::open(trace)?;
     fs::DirBuilder::new().mode(0o700).create(home)?;
     let start = Instant::now();
-    let mut agent = Agent::start(home, parent, trace, start + seconds(1170))?;
+    let mut agent = Agent::start(home, parent, trace, start + seconds(1170), proxies)?;
     let result = steps::walk(
         &mut agent,
         args[2..].iter().map(|s| s.to_str().unwrap()).collect(),
@@ -174,12 +183,19 @@ struct Agent {
     deadline: Instant,
 }
 impl Agent {
-    fn start(home: &Path, tracer: u32, trace: File, deadline: Instant) -> Result<Self> {
+    fn start(
+        home: &Path,
+        tracer: u32,
+        trace: File,
+        deadline: Instant,
+        proxies: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Result<Self> {
         let socket = home.join("agent.sock");
         let child = Command::new(env::current_exe()?.with_file_name("avault"))
             .args(["agent", "--store", "file", "--socket"])
             .arg(&socket)
             .env_clear()
+            .envs(proxies)
             .env("HOME", home)
             .env("AVAULT_HOME", home)
             .current_dir(home)
