@@ -252,7 +252,15 @@ impl Client {
             .entry(self.source.clone())
             .or_default();
         *count += 1;
-        let reply = self.process.call(frame, open)?;
+        let reply = match self.process.call(frame, open) {
+            Err(Code::PipeEnded) => {
+                // The helper declines an expired session without an answer.
+                // Charge the replacement open and its requests, not a refusal.
+                *count -= 1;
+                return Err(Code::PipeEnded);
+            }
+            result => result?,
+        };
         let h: Header = parse(&reply)?;
         if h.id != self.id {
             return Err(Code::Failed);

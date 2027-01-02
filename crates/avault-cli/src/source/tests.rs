@@ -150,8 +150,12 @@ fn source_connect_all_vaults_approval_metadata_and_status() {
         assert_eq!(denied["requests"], 4);
         assert!(denied.get("result").is_none());
     }
-    fs::write(root.join("mode"), "").unwrap();
+    // Expiry before the first reply requires replacing exactly the pending
+    // child, not dropping the connection or consuming approval a second time.
+    fs::write(root.join("mode"), "exit-once:open").unwrap();
     let connected = rpc(&agent, request.clone());
+    assert!(root.join("exited").exists());
+    assert!(agent.sources.registry().unwrap().connecting.is_empty());
     assert_eq!(count(root, "discover"), 1);
     assert_eq!(connected["requests"], 8);
     assert_eq!(connected["ok"], true);
@@ -696,6 +700,98 @@ fn source_single_flight_and_forget() {
         rpc(&agent, status(&env, false))["result"]["vaults"][0]["held_values"],
         0
     );
+}
+
+#[test]
+fn source_restart_only_before_any_answer_and_only_once() {
+    for (mode, opens, reads, expected) in [
+        ("exit-once:open", 2, 1, Some(9)),
+        ("exit-once:read", 2, 2, Some(17)),
+        ("exit:open", 2, 0, None),
+        ("exit:read", 2, 2, None),
+        ("partial:read", 1, 1, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), Arc::default());
+        fs::write(dir.path().join("mode"), mode).unwrap();
+        let result = rpc(&agent, run(&env(), "password"));
+        if let Some(n) = expected {
+            assert_eq!(result["result"]["exit_code"], 0, "{mode}");
+            assert_eq!(result["requests"], n, "{mode}");
+        } else {
+            assert_eq!(result["code"], "failed", "{mode}");
+        }
+        assert_eq!(count(dir.path(), "open"), opens, "{mode}");
+        assert_eq!(count(dir.path(), "read"), reads, "{mode}");
+    }
+}
+
+// Run explicitly with the Go module cache populated. The overlay adds a
+// test entry point, not a second implementation of the pipe protocol.
+#[test]
+#[ignore = "requires Go and the op-helper dependencies"]
+fn source_pipe_go_interop() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let helper = manifest.join("../../op-helper").canonicalize().unwrap();
+    let overlay = dir.path().join("overlay.json");
+    let test_file = manifest.join("tests/fixtures/rust_pipe_test.go");
+    let virtual_file = helper.join("rust_pipe_test.go");
+    fs::write(
+        &overlay,
+        serde_json::to_vec(&json!({"Replace":{(virtual_file.to_str().unwrap()):test_file}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let peer = dir.path().join("go-peer");
+    let built = Command::new("go")
+        .current_dir(helper)
+        .env("GOPROXY", "off")
+        .env("GOTOOLCHAIN", "local")
+        .env("GOMAXPROCS", "2")
+        .env("CGO_ENABLED", "0")
+        .args(["test", "-c", "-p=2", "-overlay"])
+        .arg(overlay)
+        .arg("-o")
+        .arg(&peer)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let mut agent = make_agent();
+    agent.sources.launcher.fake = Some(Arc::new(move || {
+        let mut cmd = Command::new(&peer);
+        cmd.arg("-test.run=^TestRustPipePeer$");
+        cmd
+    }));
+    let vault = "a".repeat(26);
+    let item = "c".repeat(26);
+    let token = format!("ops_{}", "a".repeat(200));
+    let env =
+        json!(
+            SourceEnvelope::seal(&MASTER, ID, std::slice::from_ref(&vault), token.as_bytes())
+                .unwrap()
+        );
+    let list = rpc(
+        &agent,
+        json!({"type":"source.list","envelope":env,"vault_id":vault}),
+    );
+    assert_eq!(list["result"]["content_version"], 14);
+    assert_eq!(list["result"]["entries"][0]["id"], item);
+    let meta = rpc(
+        &agent,
+        json!({"type":"source.item","envelope":env,"vault_id":vault,"item_id":item}),
+    );
+    assert_eq!(meta["requests"], 1);
+    assert!(meta["result"]["fields"].is_array());
+    assert_eq!(rpc(&agent, status(&env, true))["requests"], 1);
+    let mut delivery = run(&env, "password");
+    delivery["secrets"][0]["vault_id"] = json!(vault);
+    delivery["secrets"][0]["item_id"] = json!(item);
+    delivery["command"] = json!(["/bin/sh", "-c", "test -n \"$LOGIN\""]);
+    let result = rpc(&agent, delivery);
+    assert_eq!(result["result"]["exit_code"], 0);
+    assert_eq!(result["requests"], 1);
+    agent.begin_shutdown();
 }
 
 #[test]

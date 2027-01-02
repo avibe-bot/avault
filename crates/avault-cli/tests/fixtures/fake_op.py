@@ -37,6 +37,14 @@ def answer(req):
         return dict(ok=False, code='limit', requests=1, retry_after_secs=9)
     if second and mode == 'second:pause':
         mode = 'pause:read'
+    if mode == 'exit-once:'+op and not (root/'exited').exists():
+        (root/'exited').touch()
+        os._exit(0)
+    if mode == 'exit:'+op:
+        os._exit(0)
+    if mode == 'partial:'+op:
+        os.write(1, b'\x00')
+        os._exit(0)
     if mode == 'pause:'+op:
         trace('paused')
         for _ in range(600):

@@ -393,6 +393,9 @@ its own 0700 directory under the socket directory, rechecks the copy and
 removes differently named old copies. The helper alone needs the Mac JIT
 memory entitlement. Input closes on stop, forget, loss of all access or
 helper expiry (one hour idle, twelve hours maximum age, including sleep).
+The helper’s own 65-minute idle and 12-hour-5-minute age limits use wall
+clock time and can slip if that clock is set back. The agent enforces its
+shorter limits independently on `BootInstant`.
 The agent allows two seconds for exit before killing and reaping. Requests have a
 whole-exchange deadline (50 seconds for open, 30 otherwise), then kill. The
 helper disables core dumps before input, also disabling dumpability on Linux.
@@ -1535,7 +1538,10 @@ id to count (empty on early rejection); `requests` is its sum. Count the
 helper-reported HTTP attempts across
 open, proof, retries and reads (0 for a cache hit). A killed or broken exchange
 without a usable answer counts as **one** of unknown size, not a measured
-count. Avibe owns rate budgeting. In the January 2027 trial before reusing
+count. Exception: a closed pipe before any answer byte (including a helper
+that has reached its own limit) permits one new start per use. Charge the new
+open and repeated work. A second end is `failed`. Never replay a partial
+answer, timeout or provider error as a pipe end. Avibe owns rate budgeting. In the January 2027 trial before reusing
 proofs, `open` cost 8 requests (6 with one named vault), `version` 1 with
 either one or two vaults, and `list`, `item` and `read` 2 each. These are observations, not constants: use the
 counts returned by the helper. Source replies fit 1 MiB including wrapper;

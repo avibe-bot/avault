@@ -30,6 +30,10 @@ pub(crate) enum Code {
     // Protocol violation, not a retryable provider failure. Expose no detail.
     #[serde(rename = "failed")]
     InvalidVaultSet,
+    #[serde(rename = "failed")]
+    PipeEnded,
+    #[serde(rename = "failed")]
+    Truncated,
     Failed,
     HelperUnavailable,
     CannotOpen,
@@ -61,12 +65,24 @@ impl std::error::Error for Code {}
 #[derive(Default)]
 pub(crate) struct Usage {
     requests_by_source: BTreeMap<String, u64>,
+    restarted: bool,
     retry_after_secs: Option<u64>,
     statuses: Vec<u16>,
     pub active: bool,
     pub source_verb: bool,
 }
 impl Usage {
+    // One budget across the entire use, including nested proof lookups,
+    // account groups and any retry for a TOTP window crossing.
+    fn with_restart<T>(&mut self, mut op: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        match op(self) {
+            Err(Code::PipeEnded) if !self.restarted => {
+                self.restarted = true;
+                op(self)
+            }
+            result => result,
+        }
+    }
     pub fn include(&mut self, source: &str) {
         self.active = true;
         if valid_source(source) {
@@ -308,8 +324,23 @@ fn connect(
         r.connecting.insert(id.clone(), client.process.stop.clone());
     }
     let result: Result<_> = (|| {
-        let asked = (cache.clock)();
-        let opened = client.open(usage, &token, None)?;
+        let mut replace = false;
+        let (opened, asked) = usage.with_restart(|usage| {
+            if replace {
+                let started = (cache.clock)();
+                let next = Client::new(cache.launcher.launch()?, &id, started);
+                let mut r = cache.registry()?;
+                let stop = r.connecting.get_mut(&id).ok_or(Code::Failed)?;
+                if !stop.same_child(&client.process.stop) {
+                    return Err(Code::Failed);
+                }
+                *stop = next.process.stop.clone();
+                client = next;
+            }
+            replace = true;
+            let asked = (cache.clock)();
+            Ok((client.open(usage, &token, None)?, asked))
+        })?;
         let ids: Vec<_> = opened.vaults.iter().map(|v| v.id.clone()).collect();
         let envelope = SourceEnvelope::seal(
             agent.master.get_for(true).map_err(Code::store)?.as_bytes(),

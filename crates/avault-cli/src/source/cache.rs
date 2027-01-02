@@ -365,7 +365,10 @@ impl<'a> Flight<'a> {
                 s.held.clear();
                 s.proofs.clear();
                 self.client = None;
-            } else if matches!(e, Code::Failed | Code::Unreachable) {
+            } else if matches!(
+                e,
+                Code::Failed | Code::Unreachable | Code::PipeEnded | Code::Truncated
+            ) {
                 self.client = None;
             }
         }
@@ -388,12 +391,17 @@ impl<'a> Flight<'a> {
         self.record(result, named, asked)
     }
     pub fn list(&mut self, usage: &mut Usage, vault: &str) -> Result<(Frame, BootInstant)> {
-        self.ensure_open(usage)?;
-        let asked = (self.cache.clock)();
-        let frame = self.send(usage, Request::List { vault }, asked)?;
-        Ok((frame, asked))
+        usage.with_restart(|usage| {
+            self.ensure_open(usage)?;
+            let asked = (self.cache.clock)();
+            let frame = self.send(usage, Request::List { vault }, asked)?;
+            Ok((frame, asked))
+        })
     }
     pub fn version(&mut self, usage: &mut Usage) -> Result<()> {
+        usage.with_restart(|usage| self.version_once(usage))
+    }
+    fn version_once(&mut self, usage: &mut Usage) -> Result<()> {
         if self.ensure_open(usage)? {
             return Ok(());
         }
@@ -411,6 +419,14 @@ impl<'a> Flight<'a> {
     // An echoed version never moves a proof's clock. Discard a mismatched
     // non-proof and its payload, prove once, then read again under that proof.
     pub fn with_proof<'b>(
+        &mut self,
+        usage: &mut Usage,
+        vault: &str,
+        request: impl Fn(Option<u64>) -> Request<'b>,
+    ) -> Result<(Frame, u64)> {
+        usage.with_restart(|usage| self.proven_request(usage, vault, &request))
+    }
+    fn proven_request<'b>(
         &mut self,
         usage: &mut Usage,
         vault: &str,
@@ -462,7 +478,7 @@ impl<'a> Flight<'a> {
         };
         if stale {
             if let Err(e) = self.version(usage) {
-                if e.fatal() || e == Code::VaultGone {
+                if e.fatal() || matches!(e, Code::VaultGone | Code::PipeEnded | Code::Truncated) {
                     return Err(e);
                 }
                 self.version(usage)?;

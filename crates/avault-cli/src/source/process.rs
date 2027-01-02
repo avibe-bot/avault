@@ -268,7 +268,10 @@ fn exchange(stop: &Stop, output: &mut impl Read, request: Frame) -> Result<Frame
     input
         .write_all(&(request.len() as u32).to_be_bytes())
         .and_then(|_| input.write_all(&request))
-        .map_err(|_| Code::Unreachable)?;
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::BrokenPipe => Code::PipeEnded,
+            _ => Code::Unreachable,
+        })?;
     {
         let mut child = stop.child();
         if stop.1.get().is_some() {
@@ -278,15 +281,23 @@ fn exchange(stop: &Stop, output: &mut impl Read, request: Frame) -> Result<Frame
     }
     drop(request);
     let mut len = [0; 4];
-    output.read_exact(&mut len).map_err(|_| Code::Unreachable)?;
+    // A helper past its own idle/age limit exits before answering. Only
+    // EOF before byte one permits a restart, never a truncated response.
+    output
+        .read_exact(&mut len[..1])
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => Code::PipeEnded,
+            _ => Code::Unreachable,
+        })?;
+    output
+        .read_exact(&mut len[1..])
+        .map_err(|_| Code::Truncated)?;
     let len = u32::from_be_bytes(len) as usize;
     if !(1..=MAX_REPLY).contains(&len) {
         return Err(Code::Failed);
     }
     let mut bytes = Zeroizing::new(vec![0; len]);
-    output
-        .read_exact(&mut bytes)
-        .map_err(|_| Code::Unreachable)?;
+    output.read_exact(&mut bytes).map_err(|_| Code::Truncated)?;
     Ok(bytes)
 }
 
