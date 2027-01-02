@@ -10,7 +10,9 @@ ticks the vaults at 1Password, and each of them comes in.
 What it holds: the token (inside the SDK's client) for as long as it lives, each item it reads until
 the answer is written, and the ids of the active entries of its vaults. It keeps no item after
 answering. **It cannot wipe its memory** (Go, and the WebAssembly module's own memory): its END is the
-wiping. avault therefore ends it as early as the design allows (`docs/DESIGN.md`).
+wiping. So, said plainly: what it has read may lie in its memory until it ends, and avault ends it at
+most 60 minutes after the last use and 12 hours after its start (`docs/DESIGN.md`; see "End"). The
+system may write that memory to its own swap or sleep image; the helper cannot forbid it.
 
 It has no arguments, no socket, no port, no file of its own. It writes nothing to disk and nothing to
 its error output. What it answers is a fixed code, never the SDK's text.
@@ -47,6 +49,11 @@ Every answer has `ok`, `id`, and `requests`: the number of HTTP requests sent to
 request, failed ones included. A failure has `code`, and may have `statuses` (the HTTP status codes
 that were not 2xx, at most 8) and, for `limit`, `retry_after_secs` when 1Password said so.
 
+Every good answer has `proof`. `"proof":true`: the content versions in it were read from 1Password
+for this very request. `"proof":false`: the answer only repeats a number avault handed over (see
+`item` and `read`). ONLY A PROOF MAY RENEW THE TIME OF AVAULT'S PROOF: a number avault has handed over
+itself proves nothing when it comes back.
+
 ## Requests
 
 ### open
@@ -58,7 +65,7 @@ that were not 2xx, at most 8) and, for `limit`, `retry_after_secs` when 1Passwor
 The helper makes the SDK's client and lists the vaults this token opens, in one call.
 
 ```json
-{"ok":true,"id":1,"protocol":1,"requests":3,"may_write":null,
+{"ok":true,"id":1,"proof":true,"protocol":1,"requests":8,"may_write":null,
  "vaults":[{"id":"2fvz5lnbcw5tocokeal7uns7sy","title":"Avibe Test","content_version":14,"active_items":4},
            {"id":"q7d3kzt4m2xwvjh5cy6anbe8rp","title":"Work","content_version":3,"active_items":2}]}
 ```
@@ -84,7 +91,7 @@ The helper makes the SDK's client and lists the vaults this token opens, in one 
 
 ```json
 {"op":"version","id":2}
-{"ok":true,"id":2,"requests":1,
+{"ok":true,"id":2,"proof":true,"requests":1,
  "vaults":[{"id":"2fvz5lnbcw5tocokeal7uns7sy","title":"Avibe Test","content_version":14,"active_items":4},
            {"id":"q7d3kzt4m2xwvjh5cy6anbe8rp","title":"Work","content_version":3,"active_items":2}]}
 ```
@@ -100,7 +107,7 @@ A bound vault that the token does not open now is missing from the list. None le
 
 ```json
 {"op":"list","id":3,"vault":"2fvz5lnbcw5tocokeal7uns7sy"}
-{"ok":true,"id":3,"requests":2,"content_version":14,"title":"Avibe Test",
+{"ok":true,"id":3,"proof":true,"requests":2,"content_version":14,"title":"Avibe Test",
  "entries":[{"id":"r4wkhxvsbwyaoct5spc7j6qnpm","title":"Example login","category":"Login",
              "hosts":["github.com"],"updated":"2027-01-02T05:16:15Z"}]}
 ```
@@ -117,7 +124,7 @@ A bound vault that the token does not open now is missing from the list. None le
 
 ```json
 {"op":"item","id":4,"vault":"2fvz5lnbcw5tocokeal7uns7sy","item":"r4wkhxvsbwyaoct5spc7j6qnpm"}
-{"ok":true,"id":4,"requests":2,"content_version":14,
+{"ok":true,"id":4,"proof":true,"requests":2,"content_version":14,
  "item":{"id":"r4wkhxvsbwyaoct5spc7j6qnpm","title":"Example login","category":"Login","version":7,
          "hosts":["github.com"],"updated":"2027-01-02T05:16:15Z",
          "fields":[{"id":"username","title":"username","type":"Text"},
@@ -138,19 +145,28 @@ vault; it lists the vault again only when its version has moved. An id that is n
 `not_found`, and the entry is not asked for. What is remembered of one vault never answers for another,
 also when both stand at the same number.
 
+**`"proven":N`**, in `item` and `read`, optional: the content version avault holds as proven for that
+vault. With it the helper asks 1Password for NO version of its own: it takes N, checks the entry
+against the active list of N (listing once if it has none for N), and answers `content_version` N with
+`"proof":false`. That saves one request of the day's limit for every use under a proof avault already
+has. What it gives up lies inside avault's five minutes: a change 1Password has taken since that proof
+is not noticed by this request. A number only ever goes up: if the helper itself has seen a higher
+number for that vault than the one handed over, it does not take it, reads the versions itself, and
+answers the number it read with `"proof":true`.
+
 ### read
 
 ```json
 {"op":"read","id":5,"vault":"2fvz5lnbcw5tocokeal7uns7sy","item":"r4wkhxvsbwyaoct5spc7j6qnpm",
  "fields":["password","TOTP_qkkbdqdppgzmysdoxsf3s23n2a","nope"]}
-{"ok":true,"id":5,"requests":2,"content_version":14,"item_version":7,
+{"ok":true,"id":5,"proof":true,"requests":2,"content_version":14,"item_version":7,
  "values":[{"field":"password","type":"Concealed","value":"aHVudGVyMg=="},
            {"field":"TOTP_qkkbdqdppgzmysdoxsf3s23n2a","type":"Totp","code":"492817","period":30},
            {"field":"nope","missing":true}]}
 ```
 
-- `content_version` is that vault's, read BEFORE the item: the value belongs to a version proven before
-  it was read.
+- `content_version` is that vault's, read BEFORE the item, or the `proven` number handed over: either
+  way the value belongs to a version proven before it was read.
 - 1 to 128 field ids, no doubles. One entry of `values` for each, in the order asked.
 - `value` is the standard base64 of the value's bytes. A field without a value: `"empty":true`. A value
   over 262,144 bytes: `"too_large":true`. A field the item does not have: `"missing":true`.
@@ -200,7 +216,12 @@ passed deadline, the helper ends once the answer is written.
   while an answer waits to be read. This is how avault ends it, and what happens when avault itself
   ends.
 - An answer that avault does not read within 20 seconds: it exits with status 2.
-- 16 minutes without a request: it exits with status 0. A net under avault's own rule, not the rule.
+- Two nets under avault's own rule, which ends the helper 60 minutes after the last use and 12 hours
+  after its start: after 65 minutes without a request it exits with status 0; 12 hours and 5 minutes
+  after its start it takes no new request, finishes the one in hand, and exits with status 0. Both are
+  measured on the wall clock, so the time the computer sleeps counts. They are looked at every half
+  minute and when a request arrives: a request that comes after either time is NOT answered; the
+  helper exits with status 0, and avault, finding it ended, starts a new one.
 - Deadlines: one HTTP request 20 seconds; `open` 45 seconds in all; every other request 25 seconds in
   all. avault waits a little longer than that and then kills it.
 - Exit status: 0 ended, 2 a broken frame or request, 3 it could not start safely.

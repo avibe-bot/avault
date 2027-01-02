@@ -61,7 +61,8 @@ func start(args []string) int {
 		openWithin:  45 * time.Second,
 		otherWithin: 25 * time.Second,
 		writeWithin: 20 * time.Second,
-		idleEnd:     16 * time.Minute,
+		idleEnd:     65 * time.Minute,
+		ageEnd:      12*time.Hour + 5*time.Minute,
 	}
 	return server.serve()
 }
@@ -87,6 +88,9 @@ type request struct {
 	Vault  string   `json:"vault"`
 	Item   string   `json:"item"`
 	Fields []string `json:"fields"`
+	// Proven: the content version avault holds as proven for the vault named. With it, item and read
+	// ask 1Password for no version of their own.
+	Proven *uint32 `json:"proven"`
 }
 
 // parse reads one request and checks its form. A request that is not well formed is a broken pipe
@@ -103,16 +107,16 @@ func parse(frame []byte, opened bool) (request, bool) {
 	}
 	if req.Op == "open" {
 		return req, !opened && req.Token != "" && (req.Vaults == nil || vaultListForm(req.Vaults)) &&
-			req.Vault == "" && req.Item == "" && req.Fields == nil
+			req.Vault == "" && req.Item == "" && req.Fields == nil && req.Proven == nil
 	}
 	if !opened || req.Token != "" || req.Vaults != nil {
 		return req, false
 	}
 	switch req.Op {
 	case "version":
-		return req, req.Vault == "" && req.Item == "" && req.Fields == nil
+		return req, req.Vault == "" && req.Item == "" && req.Fields == nil && req.Proven == nil
 	case "list":
-		return req, isID(req.Vault) && req.Item == "" && req.Fields == nil
+		return req, isID(req.Vault) && req.Item == "" && req.Fields == nil && req.Proven == nil
 	case "item":
 		return req, isID(req.Vault) && isID(req.Item) && req.Fields == nil
 	case "read":
@@ -143,10 +147,17 @@ type server struct {
 	openWithin  time.Duration
 	otherWithin time.Duration
 	writeWithin time.Duration // how long avault may take to read an answer
-	idleEnd     time.Duration
-	// ahead is a request that arrived while the answer before it was still being handed over:
-	// avault had read that answer, this side had not yet seen its own write come back.
-	ahead *incoming
+	// Two nets under avault's own rule, which ends the helper 60 minutes after the last use and 12
+	// hours after its start. Both are measured on the wall clock, so that the time the computer
+	// sleeps counts. They are looked at every half minute and again when a request arrives: a helper
+	// that wakes after its hour does not answer the request that woke it.
+	idleEnd   time.Duration // without a request
+	ageEnd    time.Duration // since its start: then it takes no new request
+	lookEvery time.Duration // how often the two are looked at while nothing arrives; 0: by itself
+	// ahead holds what arrived while the answer before it was still being handed over: avault had
+	// read that answer, this side had not yet seen its own write come back. One request there is
+	// avault asking on; a second one is a request before the answer to the first.
+	ahead []incoming
 }
 
 // serve answers requests until the input ends, and returns the exit status.
@@ -164,18 +175,48 @@ func (s *server) serve() int {
 		}
 	}()
 
-	idle := time.NewTimer(s.idleEnd)
-	defer idle.Stop()
+	started := wall()
+	lastUse := started
+	// over says whether one of the two nets has been reached.
+	over := func() bool {
+		now := wall()
+		return now.Sub(lastUse) >= s.idleEnd || now.Sub(started) >= s.ageEnd
+	}
+	every := s.lookEvery
+	if every <= 0 {
+		every = s.idleEnd
+		if s.ageEnd < every {
+			every = s.ageEnd
+		}
+		if every = every / 4; every > 30*time.Second {
+			every = 30 * time.Second
+		} else if every < time.Millisecond {
+			every = time.Millisecond
+		}
+	}
+	look := time.NewTicker(every)
+	defer look.Stop()
 	for {
 		var next incoming
-		if s.ahead != nil {
-			next, s.ahead = *s.ahead, nil
+		if len(s.ahead) > 0 {
+			next, s.ahead = s.ahead[0], s.ahead[1:]
 		} else {
-			select {
-			case <-idle.C:
-				return exitEnded
-			case next = <-frames:
+			waiting := true
+			for waiting {
+				select {
+				case <-look.C:
+					if over() {
+						return exitEnded
+					}
+				case next = <-frames:
+					waiting = false
+				}
 			}
+		}
+		if over() {
+			// Too late: the request is not answered. avault finds the helper ended and starts a new one.
+			wipe(next.frame)
+			return exitEnded
 		}
 		if errors.Is(next.err, io.EOF) {
 			return exitEnded
@@ -195,21 +236,25 @@ func (s *server) serve() int {
 			if req.ID != nil {
 				id = *req.ID
 			}
+			// Nothing was asked of 1Password for a request that is not one.
+			s.helper.way.begin()
 			return s.broken(id, frames)
 		}
 		status, goOn := s.answer(req, frames)
 		if !goOn {
 			return status
 		}
-		if !idle.Stop() {
-			select {
-			case <-idle.C:
-			default:
-			}
+		lastUse = wall()
+		if lastUse.Sub(started) >= s.ageEnd {
+			// Its last hour has passed: the request in hand is finished, no new one is taken.
+			return exitEnded
 		}
-		idle.Reset(s.idleEnd)
 	}
 }
+
+// wall is the time of day without Go's monotonic reading, which stands still while the computer
+// sleeps. Differences of such times count the sleep.
+func wall() time.Time { return time.Now().Round(0) }
 
 // broken answers a request that cannot be understood, if it still can, and ends.
 func (s *server) broken(id uint64, frames <-chan incoming) int {
@@ -225,10 +270,14 @@ func (s *server) answer(req request, frames <-chan incoming) (int, bool) {
 	if req.Op == "open" {
 		within = s.openWithin
 	}
+	s.helper.way.begin()
+	if len(s.ahead) > 0 {
+		// A second request is here already, before the answer to this one.
+		return s.broken(*req.ID, frames), false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), within)
 	defer cancel()
 
-	s.helper.way.begin()
 	done := make(chan reply, 1)
 	go func() {
 		defer func() {
@@ -280,9 +329,9 @@ func (s *server) do(ctx context.Context, req request) reply {
 	case "list":
 		return s.helper.list(ctx, req.Vault)
 	case "item":
-		return s.helper.item(ctx, req.Vault, req.Item)
+		return s.helper.item(ctx, req.Vault, req.Item, req.Proven)
 	default:
-		return s.helper.read(ctx, req.Vault, req.Item, req.Fields)
+		return s.helper.read(ctx, req.Vault, req.Item, req.Fields, req.Proven)
 	}
 }
 
@@ -324,14 +373,13 @@ func (s *server) write(result reply, id uint64, requests int, frames <-chan inco
 			if errors.Is(next.err, io.EOF) {
 				return inputEnded
 			}
-			if s.ahead != nil {
-				// Two requests ahead of one answer: that is not avault.
+			if len(s.ahead) >= 2 {
+				// More than a request and its hasty follower ahead of one answer: that is not avault.
 				wipe(next.frame)
 				return notWritten
 			}
 			// avault has read this answer and asks on; our own write has only not come back yet.
-			held := next
-			s.ahead = &held
+			s.ahead = append(s.ahead, next)
 		case <-within.C:
 			return notWritten
 		}
