@@ -39,6 +39,9 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(windows)]
+pub mod windows_source;
+
 #[cfg(unix)]
 mod cache_keys;
 #[cfg(unix)]

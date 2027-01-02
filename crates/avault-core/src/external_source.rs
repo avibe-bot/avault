@@ -1,10 +1,15 @@
 //! A service account token opens one or more vaults. Neither a User Vault envelope nor
 //! a runtime credential can stand in for this envelope, even after retagging.
 
+#[cfg(not(windows))]
+use crate::WRAP_SCHEME;
 use crate::{
     decode_nonce, decrypt_with_key, seal_with_aads, slice_to_key, unb64, unwrap_dek_with_aad,
-    KEY_BYTES, WRAP_META_VERSION, WRAP_SCHEME,
+    KEY_BYTES, WRAP_META_VERSION,
 };
+// Only external sources get a platform-specific scheme. Both layers authenticate it.
+#[cfg(windows)]
+const WRAP_SCHEME: &str = "machine-dpapi-aesgcm-v1";
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -88,6 +93,7 @@ impl SourceEnvelope {
     }
 
     /// Authenticate the provider, source and complete vault set in both layers.
+    /// On Windows the payload must already be the user-protected DPAPI blob.
     pub fn seal(
         master: &[u8; KEY_BYTES],
         source: &str,
@@ -136,13 +142,48 @@ impl SourceEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
     use crate::{
         derive_blind_box_keypair_from_master, seal_blind_box,
         system_secret::{open_system_secret, SystemSecretEnvelope},
         BlindBox, BlindBoxContext, Sealed,
     };
-    use serde_json::{json, Value};
+    #[cfg(not(windows))]
+    use serde_json::json;
+    use serde_json::Value;
 
+    #[test]
+    fn source_scheme_is_platform_bound_in_both_layers() {
+        let unix: Value =
+            serde_json::from_str(include_str!("../../../tests/vectors/external_source.json"))
+                .unwrap();
+        let windows: Value = serde_json::from_str(include_str!(
+            "../../../tests/vectors/windows_source_envelope.json"
+        ))
+        .unwrap();
+        let key = std::array::from_fn(|i| i as u8);
+        for (v, native) in [(&unix["source"], !cfg!(windows)), (&windows, cfg!(windows))] {
+            let mut env: SourceEnvelope = serde_json::from_value(v["envelope"].clone()).unwrap();
+            if native {
+                assert_eq!(
+                    v["aad_utf8"],
+                    std::str::from_utf8(&aad(env.source(), env.vaults()).unwrap()).unwrap()
+                );
+                let plain = env.open(&key).unwrap();
+                assert_eq!(hex::encode(&*plain), v["plaintext_hex"]);
+                let sealed =
+                    SourceEnvelope::seal(&key, env.source(), env.vaults(), &plain).unwrap();
+                assert!(sealed.open(&key).unwrap() == plain);
+                continue;
+            }
+            assert!(env.open(&key).is_err());
+            env.wrap_meta = env.wrap_meta.replace(&env.scheme, WRAP_SCHEME);
+            env.scheme = WRAP_SCHEME.into();
+            assert!(env.open(&key).is_err());
+        }
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn external_source_vectors_and_domain_separation() {
         let fixture: Value =

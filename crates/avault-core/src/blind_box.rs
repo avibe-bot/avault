@@ -310,6 +310,27 @@ pub struct BlindBoxKeypair {
 }
 
 impl BlindBoxKeypair {
+    /// Protect a fresh receiver with a platform user key without exposing its bytes to the caller of avault.
+    #[cfg(windows)]
+    pub fn protect_receiver<T>(&self, protect: impl FnOnce(&[u8]) -> T) -> T {
+        let mut bytes = self.private_key.to_bytes();
+        let result = protect(&bytes);
+        bytes.as_mut_slice().zeroize();
+        result
+    }
+
+    /// Open a single connection box with a receiver recovered inside avault, never a machine-derived key.
+    #[cfg(windows)]
+    pub fn open_with_receiver(
+        private: &[u8],
+        blind_box: &BlindBox,
+        context: &BlindBoxContext,
+    ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        let key =
+            HpkePrivateKey::from_bytes(private).map_err(|_| anyhow::anyhow!("invalid receiver"))?;
+        open_blind_box_with_private_key(&key, blind_box, context)
+    }
+
     pub fn public_key_bytes(&self) -> Vec<u8> {
         self.public_key.to_bytes().to_vec()
     }
