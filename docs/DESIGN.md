@@ -1585,7 +1585,8 @@ envelope, the normal blind box and actual metadata):
   (including refusal of a stored token), `vault_gone`, `limit` (optional
   `retry_after_secs`), `not_found`, `too_large`, `too_many_vaults`, `failed`,
   `helper_unavailable`, `cannot_open` (including a different machine),
-  `wrong_kind`, `busy` and the existing Keychain authorization code. A source
+  `wrong_kind`, `busy`, `memory_limit` (cannot allocate or lock a cache key
+  page) and the existing Keychain authorization code. A source
   error uses the code itself as `error`, never free text. Optional `statuses`
   carries the helper's last failing exchange's HTTP status numbers (up to
   eight), not SDK text. `token_refused` and `revoked` mean 1Password no longer
@@ -1625,13 +1626,18 @@ Waiters share that flight's account-wide failure (including limits, revocation,
 transport failures and helper loss), not another item's error or the loss of
 just one vault. Only the worker counts the HTTP attempts. A later use may ask
 again. At most 16 of the 64 connections can be asking or waiting for sources;
-excess work gets `busy` immediately. Local status and forget need no source
-place. Release the place before running a command, doing a fetch or writing
-a file. Check the peer while waiting, before asking, and at handover on all
-three paths. Disconnection before handover cancels delivery; an action already
-handed off cannot be recalled.
+excess work gets `busy` immediately. A complete cache hit under fresh proofs,
+local status and forget need no source place. Release the place before running
+a command, doing a fetch or writing a file. Check the peer while waiting,
+before asking, and at handover on all three paths. A caller disappearing after
+`open` cancels the pending read, not the successful session: do not record a
+provider failure. An action already handed off cannot be recalled.
 
-Hold each value sealed under its own random key in a dedicated locked page.
+Hold each value sealed under its own random key. Pack up to 128 independent
+32-byte keys per strictly locked page, allocating pages on demand within one
+account only. Wipe each slot before reuse; the last key's drop wipes the whole
+page and unlocks it. A lock refusal fails closed with `memory_limit`, never
+an unlocked fallback. This is a local resource error, not a provider failure.
 Use only under a proof younger than 300 seconds from the time **asked** on
 `BootInstant`, including sleep. Recheck at handover. Prove on demand when
 stale, never in the background. Retry a transient `unreachable` proof once,

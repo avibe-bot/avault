@@ -150,6 +150,8 @@ sum and its file name. That needs nothing by hand: the sum is taken from the
 finished file in the same run. Raise `GO_VERSION` and its SHA-256 (from
 <https://go.dev/dl/>) in `release.yml` and `ci.yml` together.
 
+**Two approvals.** The `apple-signing` environment waits for an approval on GitHub each time a job enters it, and a release now enters it twice: first `op-helper-macos`, right after the helper is built, then `macos-artifact`, after avault has been built with the helper's sum. So a release stands still twice and needs two approvals, the second some minutes after the first. Nothing is published before the second.
+
 ## macOS signing and notarization
 
 macOS artifacts are always Developer ID signed, hardened-runtime enabled, and

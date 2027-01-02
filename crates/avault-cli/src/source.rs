@@ -23,6 +23,7 @@ pub(crate) enum Code {
     #[serde(rename = "unreachable")]
     Deadline,
     Busy,
+    MemoryLimit,
     TokenRefused,
     Revoked,
     Limit,
@@ -365,6 +366,7 @@ fn connect(
                 client = next;
             }
             replace = true;
+            usage.check_peer()?;
             let asked = (cache.clock)();
             Ok((client.open(usage, &token, None)?, asked))
         })?;
