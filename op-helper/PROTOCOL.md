@@ -15,8 +15,10 @@ its error output. What it answers is a fixed code, never the SDK's text.
 ## Start
 
 - Started with no arguments; with any argument it exits with status 3 and does nothing.
-- Before it reads the first frame: no core dump (`RLIMIT_CORE` 0; on Linux also `PR_SET_DUMPABLE` 0 and
-  the parent-death signal `SIGKILL`). If that fails it exits with status 3.
+- Before it reads the first frame: no core dump (`RLIMIT_CORE` 0; on Linux also `PR_SET_DUMPABLE` 0,
+  which also keeps other programs of the same user from reading its memory). If that fails it exits
+  with status 3. It sets no parent-death signal: on Linux that follows the THREAD that started it, and
+  avault's workers end with their connection. The end of its input is its end (see "End").
 - It empties its own environment, keeping exactly `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`,
   `http_proxy`, `NO_PROXY`, `no_proxy`. avault gives it nothing else in the first place.
 - Every HTTP request of the SDK goes through one gate of ours: `https` only, and only to a host under
@@ -27,7 +29,8 @@ its error output. What it answers is a fixed code, never the SDK's text.
 
 A frame is a 4-byte big-endian length `N`, then `N` bytes of UTF-8 JSON, one object.
 
-- A request is at most 65,536 bytes. An answer is at most 8,388,608 bytes.
+- A request is at most 65,536 bytes. An answer is at most 1,000,000 bytes, so that avault's own answer
+  to Avibe stays within the 1 MiB frame Avibe reads.
 - One request at a time: avault sends the next only after the answer. Every request carries `"id"`
   (an unsigned integer of avault's choosing); the answer repeats it.
 - A length of 0 or over the limit, JSON that is not an object, an unknown `op`, an `op` before `open`,
@@ -61,6 +64,8 @@ that were not 2xx, at most 8) and, for `limit`, `retry_after_secs` when 1Passwor
   vault is ever read or listed.
 - `may_write`: `true` if 1Password says this token may create, change, archive or delete in that vault,
   `false` if it says it may not, `null` if 1Password does not tell. Never guessed, and never tried out.
+  The SDK at this version names a vault's accessors but not which of them a token is, so protocol 1
+  answers `null`.
 - Codes: `token_refused` (not a service account token, or 1Password does not take it), `unreachable`,
   `limit`, `vault_gone`, `choose_vault`, `failed`.
 
@@ -90,7 +95,7 @@ has not reached 1Password yet.
   query; no doubles, at most 16. What is not a host is left out.
 - `updated` is the time of the program that saved the entry, not of its arrival. Compare it for
   DIFFERENT only, never for newer.
-- A title is cut at 1,024 bytes. More than 20,000 entries, or an answer over the limit: `too_large`.
+- A title is cut at 1,024 bytes. More than 5,000 entries, or an answer over the limit: `too_large`.
 
 ### item
 
@@ -143,9 +148,10 @@ password history are not in it. At most 256 fields; more: `too_large`.
 
 How they are told apart, in this order, without reading the SDK's text:
 
-1. Our gate saw a request fail without an HTTP answer, or our deadline passed: `unreachable`.
+1. Our gate saw a request end without an HTTP answer or with a server error (5xx), or our deadline
+   passed: `unreachable`.
 2. The SDK's `RateLimitExceededError`, or our gate saw HTTP 429: `limit`.
-3. `open` failed otherwise: `token_refused`.
+3. At `open`, the SDK's client does not start otherwise: `token_refused`.
 4. A later request failed otherwise. 1Password reports a revoked token to a running client as a plain
    error, so the helper asks again from the start: a NEW client with the same token. It does not start:
    `revoked`. It starts and the vault is not in its list: `vault_gone`. The vault is there and the item

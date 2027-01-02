@@ -1,0 +1,275 @@
+// avault-op: the small program around 1Password's SDK. A part of avault; only avault starts it.
+// What it is, what it answers and when it ends: PROTOCOL.md beside this file.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"runtime/debug"
+	"time"
+)
+
+const (
+	protocolVersion = 1
+
+	maxRequestBytes = 64 * 1024
+	maxAnswerBytes  = 1000 * 1000
+	maxEntries      = 5000
+	maxTitleBytes   = 1024
+	maxHosts        = 16
+	maxFields       = 256
+	maxReadFields   = 128
+	maxValueBytes   = 256 * 1024
+
+	httpDeadline = 20 * time.Second
+
+	integrationName    = "Avibe"
+	integrationVersion = "1"
+)
+
+// Exit statuses.
+const (
+	exitEnded  = 0
+	exitBroken = 2
+	exitUnsafe = 3
+)
+
+var proxyVariables = []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"}
+
+func main() {
+	os.Exit(start(os.Args))
+}
+
+func start(args []string) int {
+	if len(args) != 1 {
+		return exitUnsafe
+	}
+	debug.SetTraceback("none")
+	if err := harden(); err != nil {
+		return exitUnsafe
+	}
+	keepOnlyProxyVariables()
+	server := &server{
+		in: os.Stdin, out: os.Stdout,
+		helper:      &helper{way: installGate(), connect: sdkConnect},
+		openWithin:  45 * time.Second,
+		otherWithin: 25 * time.Second,
+		idleEnd:     16 * time.Minute,
+	}
+	return server.serve()
+}
+
+func keepOnlyProxyVariables() {
+	kept := map[string]string{}
+	for _, name := range proxyVariables {
+		if value, ok := os.LookupEnv(name); ok {
+			kept[name] = value
+		}
+	}
+	os.Clearenv()
+	for name, value := range kept {
+		os.Setenv(name, value)
+	}
+}
+
+type request struct {
+	Op     string   `json:"op"`
+	ID     *uint64  `json:"id"`
+	Token  string   `json:"token"`
+	Vault  string   `json:"vault"`
+	Item   string   `json:"item"`
+	Fields []string `json:"fields"`
+}
+
+// parse reads one request and checks its form. A request that is not well formed is a broken pipe
+// partner, not a question to answer: the helper ends.
+func parse(frame []byte, opened bool) (request, bool) {
+	var req request
+	decoder := json.NewDecoder(bytes.NewReader(frame))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || req.ID == nil {
+		return req, false
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return req, false
+	}
+	plain := req.Token == "" && req.Vault == ""
+	switch req.Op {
+	case "open":
+		return req, !opened && req.Token != "" && (req.Vault == "" || isID(req.Vault)) && req.Item == "" && req.Fields == nil
+	case "version", "list":
+		return req, opened && plain && req.Item == "" && req.Fields == nil
+	case "item":
+		return req, opened && plain && isID(req.Item) && req.Fields == nil
+	case "read":
+		if !opened || !plain || !isID(req.Item) || len(req.Fields) == 0 || len(req.Fields) > maxReadFields {
+			return req, false
+		}
+		seen := map[string]bool{}
+		for _, field := range req.Fields {
+			if !isFieldID(field) || seen[field] {
+				return req, false
+			}
+			seen[field] = true
+		}
+		return req, true
+	}
+	return req, false
+}
+
+type incoming struct {
+	frame []byte
+	err   error
+}
+
+type server struct {
+	in          io.Reader
+	out         io.Writer
+	helper      *helper
+	openWithin  time.Duration
+	otherWithin time.Duration
+	idleEnd     time.Duration
+}
+
+// serve answers requests until the input ends, and returns the exit status.
+func (s *server) serve() int {
+	// The input is read beside the work, so that its end is seen at once, also in the middle of a
+	// request: that is how avault ends this program, and what happens when avault itself ends.
+	frames := make(chan incoming)
+	go func() {
+		for {
+			frame, err := readFrame(s.in, maxRequestBytes)
+			frames <- incoming{frame, err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	idle := time.NewTimer(s.idleEnd)
+	defer idle.Stop()
+	for {
+		select {
+		case <-idle.C:
+			return exitEnded
+		case next := <-frames:
+			if errors.Is(next.err, io.EOF) {
+				return exitEnded
+			}
+			if next.err != nil {
+				return s.broken(0)
+			}
+			req, ok := parse(next.frame, s.helper.client != nil)
+			wipe(next.frame)
+			if !ok {
+				var id uint64
+				if req.ID != nil {
+					id = *req.ID
+				}
+				return s.broken(id)
+			}
+			status, goOn := s.answer(req, frames)
+			if !goOn {
+				return status
+			}
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+			idle.Reset(s.idleEnd)
+		}
+	}
+}
+
+// broken answers a request that cannot be understood, if it still can, and ends.
+func (s *server) broken(id uint64) int {
+	s.write(&failure{Code: codeFailed}, id, s.helper.way.read().requests)
+	return exitBroken
+}
+
+// answer does one request. It returns the exit status and whether the helper goes on.
+func (s *server) answer(req request, frames <-chan incoming) (int, bool) {
+	within := s.otherWithin
+	if req.Op == "open" {
+		within = s.openWithin
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+
+	s.helper.way.begin()
+	done := make(chan reply, 1)
+	go func() {
+		defer func() {
+			if recover() != nil {
+				done <- nil
+			}
+		}()
+		done <- s.do(ctx, req)
+	}()
+
+	var result reply
+	late := false
+	select {
+	case result = <-done:
+		late = ctx.Err() != nil
+	case <-ctx.Done():
+		// The SDK did not come back in time. Whatever it still does, its answer is not waited for.
+		result, late = s.helper.fail(codeUnreachable), true
+	case next := <-frames:
+		if errors.Is(next.err, io.EOF) {
+			return exitEnded, false
+		}
+		// A second request before the answer to the first.
+		wipe(next.frame)
+		return s.broken(*req.ID), false
+	}
+	if result == nil {
+		return s.broken(*req.ID), false
+	}
+
+	if !s.write(result, *req.ID, s.helper.way.read().requests) {
+		return exitBroken, false
+	}
+	if failed, isFailure := result.(*failure); isFailure && ends(failed.Code) {
+		return exitEnded, false
+	}
+	return exitEnded, !late
+}
+
+func (s *server) do(ctx context.Context, req request) reply {
+	switch req.Op {
+	case "open":
+		return s.helper.open(ctx, req.Token, req.Vault)
+	case "version":
+		return s.helper.version(ctx)
+	case "list":
+		return s.helper.list(ctx)
+	case "item":
+		return s.helper.item(ctx, req.Item)
+	default:
+		return s.helper.read(ctx, req.Item, req.Fields)
+	}
+}
+
+// write sends one answer, with the request's id and the count of what was asked of 1Password for
+// it. An answer over the limit becomes too_large.
+func (s *server) write(result reply, id uint64, requests int) bool {
+	result.stamp(id, requests)
+	body, err := json.Marshal(result)
+	if err == nil && len(body) > maxAnswerBytes {
+		wipe(body)
+		body, err = json.Marshal(&failure{head: head{ID: id, Requests: requests}, Code: codeTooLarge})
+	}
+	if err != nil {
+		return false
+	}
+	err = writeFrame(s.out, body)
+	wipe(body)
+	return err == nil
+}
