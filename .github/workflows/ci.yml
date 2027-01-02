@@ -104,6 +104,40 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo check --locked --workspace --target aarch64-pc-windows-msvc
 
+  op-helper-windows:
+    name: op-helper Windows
+    runs-on: windows-latest
+    env:
+      GO_VERSION: "1.27.5"
+      GO_WINDOWS_AMD64_SHA256: d32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847
+      CGO_ENABLED: "0"
+      GOFLAGS: -mod=readonly
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: op-helper
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Windows toolchain
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'go.zip'
+          Invoke-WebRequest "https://go.dev/dl/go$env:GO_VERSION.windows-amd64.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:GO_WINDOWS_AMD64_SHA256) { throw 'Go archive digest mismatch' }
+          $root = Join-Path $env:RUNNER_TEMP 'go-root'
+          Expand-Archive -LiteralPath $zip -DestinationPath $root
+          "GOROOT=$root\go" >> $env:GITHUB_ENV
+          "$root\go\bin" >> $env:GITHUB_PATH
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go test -count=1 -timeout=3m ./...
+      - name: Compile Windows arm64 without publishing
+        run: |
+          $env:GOARCH = 'arm64'
+          go build -trimpath -buildvcs=false -o "$env:RUNNER_TEMP\avault-op.exe" .
+
   op-helper:
     # The small Go program around 1Password's SDK (op-helper/PROTOCOL.md). Built here exactly as the
     # release builds it: one pinned toolchain, checked by its SHA-256, and no third-party action.
