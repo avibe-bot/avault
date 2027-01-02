@@ -1,10 +1,12 @@
 //! The only projection of helper replies. No generic JSON object, helper
 //! diagnostic, or SDK string can become a delivery error or a metadata field.
-use super::{
-    process::{Frame, Process, MAX_REQUEST},
-    Code, Result, Usage,
-};
+#[cfg(unix)]
+use super::process::{Frame, Process, MAX_REQUEST};
+use super::{Code, Result, Usage};
+#[cfg(windows)]
+pub(super) type Frame = Zeroizing<Vec<u8>>;
 use avault_core::external_source::valid_provider_id;
+#[cfg(unix)]
 use avault_store::BootInstant;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -12,6 +14,7 @@ use zeroize::Zeroizing;
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(super) enum Request<'a> {
+    #[cfg(unix)]
     Open {
         token: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,6 +39,7 @@ pub(super) enum Request<'a> {
     },
 }
 
+#[cfg(unix)]
 impl<'a> Request<'a> {
     pub fn vault(&self) -> Option<&'a str> {
         match self {
@@ -197,16 +201,17 @@ struct Header<'a> {
     statuses: Vec<u16>,
 }
 #[derive(Serialize)]
-struct Message<'a> {
-    id: u64,
+pub(super) struct Message<'a> {
+    pub id: u64,
     #[serde(flatten)]
-    request: Request<'a>,
+    pub request: Request<'a>,
 }
 
 pub(super) fn parse<'a, T: Deserialize<'a>>(frame: &'a Frame) -> Result<T> {
     serde_json::from_slice(frame).map_err(|_| Code::Failed)
 }
 
+#[cfg(unix)]
 pub(super) struct Client {
     pub process: Process,
     source: String,
@@ -214,6 +219,7 @@ pub(super) struct Client {
     pub used: BootInstant,
     id: u64,
 }
+#[cfg(unix)]
 impl Client {
     pub fn new(process: Process, source: &str, started: BootInstant) -> Self {
         Self {
@@ -261,38 +267,50 @@ impl Client {
             }
             result => result?,
         };
-        let h: Header = parse(&reply)?;
-        if h.id != self.id {
-            return Err(Code::Failed);
-        }
-        *count = *count - 1 + u64::from(h.requests);
-        if h.ok && h.code.is_none() {
-            return Ok(reply);
-        }
-        // The only diagnostic allowed through is a bounded list of HTTP
-        // statuses from the failed exchange, never SDK or provider text.
-        usage.statuses = h
-            .statuses
-            .into_iter()
-            .filter(|s| (100..=599).contains(s) && !(200..300).contains(s))
-            .take(8)
-            .collect();
-        Err(match h.code {
-            Some("unreachable") => Code::Unreachable,
-            Some("token_refused") => Code::TokenRefused,
-            Some("revoked") => Code::Revoked,
-            Some("vault_gone") => Code::VaultGone,
-            Some("limit") => {
-                usage.retry_after_secs = h.retry_after_secs;
-                Code::Limit
-            }
-            Some("not_found") => Code::NotFound,
-            Some("too_large") => Code::TooLarge,
-            Some("too_many_vaults") => Code::TooManyVaults,
-            _ => Code::Failed,
-        })
+        checked(usage, &self.source, self.id, reply)
     }
+}
 
+// The caller has already charged one unknown attempt. Replace it only after validating the header.
+pub(super) fn checked(usage: &mut Usage, source: &str, id: u64, reply: Frame) -> Result<Frame> {
+    let h: Header = parse(&reply)?;
+    if h.id != id {
+        return Err(Code::Failed);
+    }
+    let count = usage
+        .requests_by_source
+        .get_mut(source)
+        .ok_or(Code::Failed)?;
+    *count = *count - 1 + u64::from(h.requests);
+    if h.ok && h.code.is_none() {
+        return Ok(reply);
+    }
+    // The only diagnostic allowed through is a bounded list of HTTP
+    // statuses from the failed exchange, never SDK or provider text.
+    usage.statuses = h
+        .statuses
+        .into_iter()
+        .filter(|s| (100..=599).contains(s) && !(200..300).contains(s))
+        .take(8)
+        .collect();
+    Err(match h.code {
+        Some("unreachable") => Code::Unreachable,
+        Some("token_refused") => Code::TokenRefused,
+        Some("revoked") => Code::Revoked,
+        Some("vault_gone") => Code::VaultGone,
+        Some("limit") => {
+            usage.retry_after_secs = h.retry_after_secs;
+            Code::Limit
+        }
+        Some("not_found") => Code::NotFound,
+        Some("too_large") => Code::TooLarge,
+        Some("too_many_vaults") => Code::TooManyVaults,
+        _ => Code::Failed,
+    })
+}
+
+#[cfg(unix)]
+impl Client {
     pub fn open(
         &mut self,
         usage: &mut Usage,

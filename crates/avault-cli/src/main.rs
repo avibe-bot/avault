@@ -8,7 +8,6 @@ mod delivery;
 #[cfg(unix)]
 use delivery::Delivery;
 mod mail;
-#[cfg(unix)]
 mod source;
 mod system;
 
@@ -22,9 +21,7 @@ use avault_core::{
 #[cfg(unix)]
 use avault_store::BootInstant;
 use avault_store::{Backend, MasterKey, PassphraseFileStore};
-#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD as B64;
-#[cfg(unix)]
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -90,9 +87,7 @@ const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_AGENT_READ_TIMEOUTS: u8 = 30;
 #[cfg(unix)]
 const MAX_AGENT_CONNECTIONS: usize = 64;
-#[cfg(unix)]
 const MIN_APPROVAL_NONCE_BYTES: usize = 16;
-#[cfg(unix)]
 const MAX_APPROVAL_NONCE_BYTES: usize = 128;
 const FETCH_REDACTION: &str = "[avault-redacted]";
 const MAX_TOTP_MIN_TTL_SECS: u64 = 60;
@@ -239,6 +234,8 @@ fn run(args: Vec<OsString>) -> anyhow::Result<u8> {
         "rebox-key" => rebox_key_cmd(&args[1..], &config, &mut stdin),
         // Keyless: `verify` is not given the store selection, so it cannot reach a store.
         "verify" => verify_cmd(&args[1..], &mut stdin),
+        #[cfg(windows)]
+        "source" if args.len() == 2 && args[1] == "exchange" => source::exchange(&config),
         "source" if args.len() == 2 && args[1] == "helper" => {
             let sha256 = op_helper_pin();
             let file = sha256.map(op_helper_file);
@@ -943,7 +940,6 @@ fn zeroizing_vec_to_array<const N: usize>(
     Ok(out)
 }
 
-#[cfg(unix)]
 fn parse_approval_context(input: &ApprovalContextInput) -> anyhow::Result<ApprovalContext> {
     let nonce = B64
         .decode(input.nonce.as_bytes())
@@ -1016,7 +1012,7 @@ fn op_helper_pin() -> Option<&'static str> {
     })
 }
 fn op_helper_file(pin: &str) -> String {
-    format!("avault-op-{}", &pin[..12])
+    format!("avault-op-{}{}", &pin[..12], env::consts::EXE_SUFFIX)
 }
 
 fn deliver_cmd(args: &[OsString], config: &CliConfig, input: &mut impl Read) -> anyhow::Result<u8> {
@@ -1168,8 +1164,6 @@ enum Material {
         tier: SecretTier,
         envelope: Sealed,
     },
-    // Non-Unix one-shot builds parse this arm only to refuse it.
-    #[cfg_attr(not(unix), allow(dead_code))]
     Source {
         #[serde(rename = "tier")]
         _tier: SourceTier,
@@ -1206,14 +1200,12 @@ fn default_secret_tier() -> SecretTier {
     SecretTier::Standard
 }
 
-#[cfg(unix)]
 #[derive(Debug, Clone, Deserialize)]
 struct ApprovalContextInput {
     nonce: String,
     expires_at_unix: u64,
 }
 
-#[cfg(unix)]
 struct ApprovalContext {
     nonce: Vec<u8>,
     expires_at_unix: u64,
@@ -4641,7 +4633,6 @@ enum AgentRequest {
     Totp(AgentTotpRequest),
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct AgentTotpRequest {
     grant_id: Option<String>,
@@ -4685,7 +4676,6 @@ struct AgentDekInput {
     digest: Option<String>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentRunDeliverRequest {
@@ -4696,7 +4686,6 @@ struct AgentRunDeliverRequest {
     _context: Option<serde_json::Value>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentFetchDeliverRequest {
@@ -4707,7 +4696,6 @@ struct AgentFetchDeliverRequest {
     _context: Option<serde_json::Value>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct AgentAuthSecretInput {
     name: String,
@@ -5482,10 +5470,10 @@ fn grant_key_from_id(grant_id: String) -> anyhow::Result<GrantKey> {
     Ok(GrantKey { grant_id })
 }
 
-#[cfg(unix)]
 fn open_env_secrets_for_agent(
     secrets: Vec<EnvSecretInput>,
-    keys: &delivery::Keys<'_>,
+    #[cfg(unix)] keys: &delivery::Keys<'_>,
+    #[cfg(windows)] keys: &source::Keys,
 ) -> anyhow::Result<Vec<OpenedEntry>> {
     let mut opened = Vec::with_capacity(secrets.len());
     let mut seen = BTreeSet::new();
@@ -5576,7 +5564,6 @@ fn open_named_secrets_for_agent(
     Ok(opened)
 }
 
-#[cfg(unix)]
 fn reject_agent_one_shot_secret_fields(
     dek_blindbox: Option<&BlindBox>,
     approval: Option<&serde_json::Value>,
@@ -5587,7 +5574,6 @@ fn reject_agent_one_shot_secret_fields(
     Ok(())
 }
 
-#[cfg(unix)]
 fn reject_agent_env_one_shot_fields(secrets: &[EnvSecretInput]) -> anyhow::Result<()> {
     for secret in secrets {
         if secret.totp && matches!(secret.material, Material::Source { .. }) {

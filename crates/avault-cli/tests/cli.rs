@@ -39,8 +39,7 @@ fn source_helper_reports_the_build_pin_without_store_or_stdin() {
             && s.bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     });
-    let expected =
-        serde_json::json!({"sha256":pin,"file":pin.map(|s|format!("avault-op-{}",&s[..12]))});
+    let expected = serde_json::json!({"sha256":pin,"file":pin.map(|s|format!("avault-op-{}{}",&s[..12],std::env::consts::EXE_SUFFIX))});
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
         expected
