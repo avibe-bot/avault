@@ -1676,19 +1676,29 @@ cache. `op-helper/PROTOCOL.md` specifies the bootstrap, pipe name, mutual proof,
 record bytes and teardown; `tests/vectors/windows_source_pipe.json` covers both
 initial discovery and reuse. The same-user residual in §17 still applies.
 
-**Connection and custody.** Use the existing one-shot `pubkey`, derived from
-`machine.key` (`pubkey_cmd`), **not** an agent's ephemeral key. As on Unix,
-only the instance owner may connect, replace or disconnect. For `source.connect`
-avault checks the canonical source id, the approval nonce (standard base64,
-16–128 decoded bytes), `now < expires_at_unix <= now + 300`, and the same
-`external-source-connect` blind-box AAD including the nonce and expiry. Check
-expiry again before committing. A new process has no spent-nonce set: a box
-alone could be presented twice while valid. Avibe's service, not the CLI,
-binds the challenge to that owner session, source and replacement, atomically
-consumes it **before** dispatch, and never persists the box. A failed attempt
+**Connection and custody.** Only the instance owner may connect, replace or
+disconnect. Do **not** use the ordinary one-shot `pubkey`: it derives from
+`machine.key`, so a recorded blind box plus a later copy of the home could
+reveal the token without opening the DPAPI-protected source envelope.
+
+For each `source.challenge` avault generates a fresh X25519 pair. Return its
+public key and fingerprint, plus the private half protected by user-scope
+DPAPI as below, with additional entropy `ASCII(source) || decoded_nonce`.
+Only the public half and challenge go to the browser. The service keeps the
+protected private half **only in memory** with the challenge, bound to the
+owner session, source and replacement. It atomically takes and forgets that
+state before dispatching `source.connect` with the protected half, approval
+and blind box. Never persist either box. An expired, failed or lost attempt
 needs a fresh challenge. A replacement uses a fresh source id.
 
-Before sealing as in §10.1a, protect **only the source token** with Windows
+At both steps avault validates the canonical source id, approval nonce
+(standard base64, 16–128 decoded bytes) and `now < expires_at_unix <= now + 300`.
+At connect it unprotects the private half, opens the box only with that key
+and the `external-source-connect` AAD including nonce and expiry, wipes the
+key and checks expiry again before commitment. A recorded box alone is not
+reusable. DPAPI does not consume a blob; the service enforces single dispatch.
+
+Before sealing as in §10.1a, protect the source token with Windows
 user-scope DPAPI. Use `CryptProtectData` / `CryptUnprotectData` with
 `CRYPTPROTECT_UI_FORBIDDEN`, no machine flag, no prompt, and the 32 ASCII
 source characters as additional entropy. Put the resulting blob inside the
@@ -1696,8 +1706,11 @@ machine envelope. Replace `machine-aesgcm-v1` by `machine-dpapi-aesgcm-v1` in
 the envelope, `wrap_meta` and the AAD of **both** layers. Reject the other
 platform's scheme in both directions, without retry or implicit migration.
 Authenticate and unwrap the entire envelope and unprotect before using even a
-warm helper. On failure return `cannot_open` without contacting it. A copied
-home including the file key is insufficient. No change to the owner's other
+warm helper. On failure return `cannot_open` without contacting it. Distinguish
+an unavailable user DPAPI context in this logon session (`session_unavailable`)
+from a token that cannot be opened; do not infer the cause from an SSH
+environment variable. Preserve the envelope and references in either case.
+A copied home including the file key is insufficient. No change to the owner's other
 secrets, store, export or recovery rules. Wipe temporary plaintext, including
 DPAPI output before freeing it. Neither token nor field goes through Python,
 argv, diagnostics, a backup or a staging file.
@@ -1729,8 +1742,10 @@ an extra list after a change.
   fallback. Access denied alone proves nothing. For a write denial, a fresh
   `READ_CONTROL` owner check can establish same-user ownership but cannot
   authorize I/O on another handle. Resolve first-start contention by waiting
-  for the winner, not by opening two sessions. A missing name permits a
-  service start. Only verified same-user unavailability before dispatch
+  for the winner, not by opening two sessions. The pipe has one place: wait
+  at most 5 seconds for it, then return `busy` only before admission or any
+  handoff. Avibe retries after 2 and 4 seconds, as on Unix. A missing name
+  permits a service start. Only verified same-user unavailability before dispatch
   (elevation or exit) permits a private helper for this use. It must pass
   the identical owner and token checks. A failed proof or corrupt record is
   `failed`, never a downgrade or an automatic replay.
@@ -1754,35 +1769,36 @@ finished SHA-256 in avault, then sign avault. Publish only the checked pair.
 Launch from a private verified directory, pin the image against substitution
 through process creation, and pass an explicit handle list.
 
-**Proposed crash-dump boundary.** `avault-store/src/lib.rs` (`harden_process_memory`,
-line 365 in 0.1.23) sets only `SEM_NOGPFAULTERRORBOX` on Windows. Microsoft
-Learn's *WerSetFlags* describes `WER_FAULT_REPORTING_FLAG_NOHEAP` as excluding
-heap information, not forbidding dumps. *Collecting User-Mode Dumps* describes
-local dump collection as independent of reporting. For Windows sources, before
-reading secrets, require both settings in avault and the helper, a protected
-user-only helper process DACL and no helper diagnostics or dump writer.
-Check the native registry view at
-`HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps`.
-Refuse a machine-wide policy **or** a per-image key for `avault.exe` or the
-exact pinned helper basename. Conservatively treat the root's presence, even
-empty or containing only other applications' subkeys, as potentially enabling
-defaults. Only definite absence passes; unreadable policy or failure to apply
-reporting safeguards also refuses with `crash_dump_policy`. Do not change
-machine policy. This may exclude developer machines. An administrator changing
-policy after the check, a debugger, the paging file and the sleep image remain
-outside this guarantee. SDK, Go and WebAssembly copies can remain until process
-exit, even for `item`.
+**Crash-dump boundary.** Terminate on a fault rather than hand it to Windows
+Error Reporting. Start the helper with a protected user-only process DACL,
+no `GOTRACEBACK` setting (in particular not `wer`), no `SetTraceback` call,
+null stderr and no dump writer. Leave reporting disabled and let Go terminate
+on a fatal fault (exit 2). In `avault.exe` install a last-chance fault handler
+that terminates immediately, without diagnostics, before handling source
+secrets. Do not refuse a machine merely because a `LocalDumps` key exists.
+A fault no application can catch on a machine with administrator-enabled
+dumps is a residual risk. An administrator, a debugger, the paging file and
+the sleep image remain outside this guarantee. SDK, Go and WebAssembly copies
+can remain until process exit, even for `item`.
 
 **Windows acceptance checks (not claims of coverage).** With Defender on,
 check a second user's first-instance claim (no byte, no delivery), simultaneous
 starts (one SDK open), immediate caller EOF with the helper alive, ten uses
 and their measured requests, and expiry across sleep. Check elevated start
 then ordinary use **and stop**, including actual process exit, stop during
-work, update and reset. Verify crash-reporting policy and absence of dumps
-with a synthetic fault on an isolated host, including a configured local-dump
-policy. Check `cannot_open` under another account with a copied home and after
-an administrative reset and fresh logon of a local account; distinguish that
-from a normal password change or managed recovery.
+work, update and reset. Check `cannot_open` under another account with a
+copied home and after an administrative reset and fresh logon of a local
+account; distinguish that from a normal password change or managed recovery.
+Start Avibe over key-authenticated SSH: check whether user DPAPI is unavailable,
+verify no deletion and reopen the unchanged source on a normal local start
+without replacing the token.
+
+On an isolated Windows host, enable full `LocalDumps` first machine-wide,
+then separately by image name. For each configuration first prove a crashing
+control program produces a dump. With a synthetic marker in place of a token,
+exercise an access violation, fail-fast, Go panic, WebAssembly fault and a
+fault in `avault.exe`. Require **no dump file** in `CrashDumps` for each;
+a dump is a failed check, not a reason to search it for the marker.
 
 ### System credential transport
 
