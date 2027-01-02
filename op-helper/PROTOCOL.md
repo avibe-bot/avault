@@ -1,8 +1,9 @@
 # avault-op: the small program around 1Password's SDK
 
 `avault-op` is a part of avault. It exists because 1Password's SDK is not Rust: the SDK's core is a
-WebAssembly module, run here by a Go program. avault starts it, speaks to it over the two pipes it is
-born with, and ends it. Nothing else starts it, and it speaks to nothing but avault and 1Password.
+WebAssembly module, run here by a Go program. Only avault starts it. On macOS and Linux avault
+speaks to it over the two pipes it is born with and ends it. The Windows contract below adds one
+local named pipe for reuse by successive invocations of avault.
 
 One helper serves one service account token, and with it every vault that token was given: a person
 ticks the vaults at 1Password, and each of them comes in.
@@ -14,10 +15,10 @@ wiping. So, said plainly: what it has read may lie in its memory until it ends, 
 most 60 minutes after the last use and 12 hours after its start (`docs/DESIGN.md`; see "End"). The
 system may write that memory to its own swap or sleep image; the helper cannot forbid it.
 
-It has no arguments, no socket, no port, no file of its own. It writes nothing to disk and nothing to
-its error output. What it answers is a fixed code, never the SDK's text.
+It has no arguments, no listening socket, no port, no file of its own. It writes nothing to disk
+and nothing to its error output. What it answers is a fixed code, never the SDK's text.
 
-## Start
+## Start (macOS and Linux)
 
 - Started with no arguments; with any argument it exits with status 3 and does nothing.
 - Before it reads the first frame: no core dump (`RLIMIT_CORE` 0; on Linux also `PR_SET_DUMPABLE` 0,
@@ -210,7 +211,7 @@ look and no new client. It ends only when none of its vaults is left.
 After `token_refused`, `revoked`, `too_many_vaults`, a `vault_gone` that leaves no vault, and after a
 passed deadline, the helper ends once the answer is written.
 
-## End
+## End (macOS and Linux)
 
 - End of input on its pipe: it exits at once with status 0, also in the middle of a request and also
   while an answer waits to be read. This is how avault ends it, and what happens when avault itself
@@ -225,6 +226,103 @@ passed deadline, the helper ends once the answer is written.
 - Deadlines: one HTTP request 20 seconds; `open` 45 seconds in all; every other request 25 seconds in
   all. avault waits a little longer than that and then kills it.
 - Exit status: 0 ended, 2 a broken frame or request, 3 it could not start safely.
+
+## Windows: one SDK session, a new connection for each use
+
+This is the wire contract, not a capability advertisement. The operations, sizes, HTTP gate,
+request deadlines and error vocabulary above apply with the following changes. There is no
+Windows resident Rust agent. The service starts one-shot avault to launch a pinned helper;
+a command may be a client, never a launcher. The helper keeps the token, SDK client and
+versioned active ids. It neither retains items for reuse nor guarantees erasure of copies in
+Go or WebAssembly before exit.
+
+### Creation and ownership
+
+- Before reading input, restrict process access to the user and harden crash reporting (Appendix C).
+  The only inherited handles are the private bootstrap input/output, null stderr and a dedicated
+  service lifetime signal. Never inherit avault's own standard handles or a command's handles.
+  Keep the proxy allowlist above; do not inherit arbitrary environment or search paths.
+- The **only** token transfer to the helper is the initial length-prefixed JSON on that private
+  input. Required: `source` (32 lowercase hex characters), `token` (the service token), `pin`
+  (64 lowercase hex characters, the verified helper SHA-256). Optional: `vaults` as for `open`
+  (absent for discovery), `once` (32 lowercase hex characters from 16 fresh random bytes for
+  one private use). No paths or caller-chosen pipe names. Validate before any SDK call.
+- Claim `\\.\pipe\avault-op-v1-<SID>-<source>` (append `-<once>` only for a private use).
+  SID is the canonical string of the process token's **user**, never the default owner group.
+  Create a duplex byte pipe with that explicit owner and a protected DACL granting that SID alone
+  access, `FILE_FLAG_FIRST_PIPE_INSTANCE`, one instance, `PIPE_REJECT_REMOTE_CLIENTS`. Keep that
+  instance across disconnects. A loser exits without opening the SDK; the launcher rechecks the
+  winner, not a guessed alternative. A name collision by itself proves nothing about ownership.
+- For **every** client open, even to stop, set `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
+  Before writing a byte compare the owner SID from `GetSecurityInfo` on the connected handle
+  with the caller's own user SID. Do not give a server impersonation rights, even on an error.
+  Never transfer an owner check to a replacement handle. See Appendix C for inaccessible pipes.
+
+### Proof and records (version 1)
+
+The private bootstrap pair after the initial JSON and every new named connection use the same
+exchange. `||` denotes byte concatenation. Text constants are ASCII without a terminator. Integers
+are unsigned big-endian. Read exactly the specified lengths, with bounded waits even before proof.
+
+1. Client (avault) sends `OPW1 || C`; helper replies `H`. C and H are each 32 fresh, independent
+   bytes from the OS cryptographic RNG, never reused on reconnect. These are the only clear bytes
+   of a data connection. Refuse other prefixes except the separate end operation below.
+2. Derive a 32-byte key with HKDF-SHA256 (RFC 5869, extract and expand). Input key material is the
+   **exact token bytes**, including the prefix, not base64-decoded, trimmed or hashed first.
+   Salt = `C || H`; info = `avault:op:windows-pipe:v1:` followed by the 32 ASCII source characters.
+3. Each following record is `u32(N) || ciphertext || tag` using AES-256-GCM and the full 16-byte
+   tag. N counts ciphertext **plus tag**, not the length word. AAD is the four length bytes,
+   then the **32 decoded bytes** of the pinned digest, then the concatenated ASCII vault ids in
+   strict envelope order (26 bytes each, no separators). For discovery only, the last part is
+   empty throughout the private exchange. After discovery, both ends use the complete bound set,
+   not just the vaults still accessible. Neither digest nor ids are taken from the named peer.
+4. Nonce = `C2H1 || u64(counter)` toward the helper or `H2C1 || u64(counter)` toward avault.
+   Each direction starts at zero and advances by one per authenticated record; neither nonce nor
+   counter is transmitted. No wrap, skip, reset under the same key, or attempt to resynchronize.
+5. Record zero from the client has plaintext `client` (six bytes). Only after authenticating those
+   exact bytes does the helper send its record zero, plaintext `helper` (six bytes). Only after
+   authenticating that reply may the client ask anything. A proof is not an SDK request, a vault
+   version or a use for the idle clock.
+6. From counter one, except for the fixed commit exchange below, each plaintext is exactly the
+   JSON body above, without an inner length. Check
+   N **before allocation**: 22 for proofs, 17–65,552 for requests, 17–1,000,016 for replies. Never
+   parse unauthenticated bytes. Truncation, failed authentication, a bad proof or framing error
+   closes the connection with no diagnostic on the wire. Discard its key. No plaintext fallback,
+   even for errors. A malformed or unauthenticated peer cannot renew the session or invoke the SDK.
+
+`tests/vectors/windows_source_pipe.json` is common to Go and Rust. `ikm_hex` is a counting byte
+sequence, **not** a service credential; test the record layer independently of token parsing.
+`discovery` and `reuse` give complete hellos and records (including length words), expected keys
+and the AAD suffix after the length. `reject_reuse_request` gives independent bad inputs in place
+of the first request after both reuse proofs. Also reject changed token, source, random, pin or
+bound set, a repeated record and an otherwise valid record in the wrong phase.
+
+### Opening, using and ending
+
+- Claim the name before the private proof. Only on that private pair, accept exactly one sealed
+  `{"id":1,"op":"open"}`. Use the token and optional binding from bootstrap. Return the normal
+  sealed `open` answer. On failure, lost launcher before commitment or failed binding validation,
+  end the helper. On success avault confirms acceptance with a sealed `commit` (the six ASCII
+  bytes, client counter 2). The helper answers `ready` (five ASCII bytes, helper counter 2), then
+  closes both bootstrap handles. No named operation may run before commitment. The bootstrap
+  uses no other records.
+- On the named pipe allow only `version`, `list`, `item` and `read`. No `open`, token, `vaults`
+  or `proven`. Serialize calls. Check the bound vault and active item as above, always obtain a
+  fresh version, and require `proof:true` on success. Read the item anew on every use. Normal
+  disconnect ends just that connection; a private helper ends after its one authenticated use
+  (one connection, possibly several requests), also on client loss. A partial answer, provider
+  error or timeout is never an invitation to replay the operation.
+- On a **new named connection only**, the four bytes `END1` instead of `OPW1` mean exit without
+  reply. This needs the owner check but no token, proof or envelope. It cannot return data and
+  is never recognized inside a data connection. Service lifetime signal loss also ends the
+  process, including during startup, blocked I/O or an SDK operation. Do not infer exit from
+  writing `END1`: the service confirms termination.
+- End on the terminal errors above. Independently enforce **60 minutes idle and 12 hours from
+  process start**, including sleep, using a boot clock that counts suspend. Check while idle,
+  before admitting each request and on completion. No new work at either limit; an admitted
+  operation may finish. Only a completed authenticated operation resets idle, never a hello,
+  proof, invalid input or background timer. A private helper also has a bounded wait for its
+  first caller and is stopped by the service as soon as the use ends.
 
 ## What it is built from
 
