@@ -18,10 +18,12 @@ This matches the distribution decision in `docs/DESIGN.md` Section 16, decision
    version with the installed binary's self-reported version.
    It also fails if the tagged commit is not reachable from `origin/master`.
 5. GitHub Actions runs `.github/workflows/release.yml`.
-6. The workflow builds, strips, packages, checksums, and uploads the supported
-   platform artifacts. Release builds run with Cargo's committed lockfile via
-   `--locked`. macOS binaries are Developer ID signed and notarized before they
-   are packaged (see "macOS signing and notarization").
+6. The workflow first builds `avault-op`, the small program around 1Password's
+   SDK, and finishes it (see "op-helper"). Then it builds, strips, packages,
+   checksums, and uploads the supported platform artifacts. Release builds run
+   with Cargo's committed lockfile via `--locked`. macOS binaries are Developer
+   ID signed and notarized before they are packaged (see "macOS signing and
+   notarization").
 7. The workflow creates the GitHub Release for the tag and uploads
    `manifest.json`.
 
@@ -49,8 +51,10 @@ avault-<version>-<target>.tar.gz
 avault-<version>-<target>.tar.gz.sha256
 ```
 
-The tarball contains a single executable: `avault` on Unix targets and
-`avault.exe` on Windows targets.
+On Windows targets the tarball contains a single executable, `avault.exe`. On
+macOS and Linux targets it contains two: `avault` and the helper that belongs to
+it, `avault-op-<first 12 hex digits of the helper's SHA-256>` (see "op-helper").
+The publish job fails if an archive holds anything else.
 
 For tag `v0.1.0`, examples are:
 
@@ -96,6 +100,55 @@ version to each target asset and its SHA-256 digest:
 ```
 
 The digest is the SHA-256 of the `.tar.gz` asset, not the unpacked binary.
+
+## op-helper
+
+`avault-op` is a part of avault: the one place where 1Password's SDK runs
+(`op-helper/PROTOCOL.md`, and `docs/DESIGN.md` for why it exists and what is
+honest about it). avault starts only the helper whose SHA-256 is built into
+avault itself, so the order of the release is fixed:
+
+1. **`op-helper`** builds the helper for the four macOS and Linux targets in one
+   Linux job: plain Go, `CGO_ENABLED=0`, `-trimpath`, no build id, the module
+   versions and sums of `op-helper/go.sum` (`-mod=readonly`). The Go toolchain
+   is the official archive of the version in the workflow's `GO_VERSION`,
+   checked against `GO_LINUX_AMD64_SHA256`; no third-party action installs it.
+   The same script, `build-support/build-op-helper.sh`, runs in CI on every
+   pull request, twice with separate caches, and the two results must be the
+   same bytes.
+2. **`op-helper-macos`** signs and notarizes the two macOS helpers in the
+   `apple-signing` environment. It builds nothing. The identifier is
+   `bot.avibe.avault.op`, its own, so that avault's Keychain approval never
+   covers the helper. It is signed with the hardened runtime and exactly one
+   entitlement, `com.apple.security.cs.allow-unsigned-executable-memory`
+   (`build-support/avault-op.entitlements.plist`): the WebAssembly runtime
+   inside the helper compiles 1Password's core at start and is killed without
+   it. Library validation stays on; there is no `get-task-allow`.
+   `build-support/verify-macos-entitlements.sh` fails the job if the signed
+   file carries anything else, and the signed file must then start
+   (`build-support/op-helper-smoke.py`).
+3. **`build`** downloads the FINISHED helper for its target (for macOS the
+   signed and notarized file), checks it against the sum recorded beside it,
+   and builds avault with `AVAULT_OP_HELPER_SHA256` set to that sum. The helper
+   goes into the archive under the name that carries the first 12 hex digits of
+   the sum.
+4. **`macos-artifact`** signs avault as before, without any entitlement, and
+   does not touch the helper again; it only verifies the helper's identity and
+   entitlement once more.
+5. Every macOS and Linux archive is unpacked afresh on a runner of its own
+   architecture: `build-support/check-packed-helper.sh` requires that the sum
+   `avault source helper` reports is the SHA-256 of the helper beside it, and
+   the helper must start.
+
+No job that holds the signing certificate runs `cargo` or `go build`.
+
+Windows archives carry no helper and their avault is built without a sum:
+there the 1Password kind does not exist yet.
+
+**Changing the Go version or the SDK** changes the helper's bytes and so its
+sum and its file name. That needs nothing by hand: the sum is taken from the
+finished file in the same run. Raise `GO_VERSION` and its SHA-256 (from
+<https://go.dev/dl/>) in `release.yml` and `ci.yml` together.
 
 ## macOS signing and notarization
 
@@ -157,8 +210,10 @@ key). Do not commit Apple certificates or credentials.
    online.
 5. Always deletes the temporary keychain, the `.p12`, and the `.p8`, even when an
    earlier step failed.
-6. Runs the signed binary's `--version`, then packages it in the same
-   single-member `avault-<version>-macos-<arch>.tar.gz` that Avibe consumes.
+6. Runs the signed binary's `--version`, then packages it, with the helper
+   that came in the unsigned archive, in the
+   `avault-<version>-macos-<arch>.tar.gz` that Avibe consumes, and checks the
+   packed archive once more (see "op-helper").
 
 ### Code identity contract
 
@@ -196,6 +251,11 @@ for the host platform, downloads the asset named by `manifest.json`, verifies
 the SHA-256 digest, unpacks the `avault` executable, and verifies the unpacked
 binary's exact SHA-256 and byte size against
 `avibe/core/data/avault_verified_binaries.json` before staging and executing it.
+An Avibe that knows the 1Password kind also unpacks the `avault-op-<12 hex>`
+member and puts it beside `avault` under the same name. It does not verify or
+start that file: avault does both, against the sum built into it. An older
+Avibe takes `avault` alone, and that avault answers `helper_unavailable` for
+the 1Password kind, which such an Avibe never asks for.
 
 - **Pinning a new release in Avibe:** bump `AVAULT_VERSION` in Avibe only
   together with all six published target entries (unpacked binary SHA-256 and
