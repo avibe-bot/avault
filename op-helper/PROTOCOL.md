@@ -1,0 +1,214 @@
+# avault-op: the small program around 1Password's SDK
+
+`avault-op` is a part of avault. It exists because 1Password's SDK is not Rust: the SDK's core is a
+WebAssembly module, run here by a Go program. avault starts it, speaks to it over the two pipes it is
+born with, and ends it. Nothing else starts it, and it speaks to nothing but avault and 1Password.
+
+One helper serves one service account token, and with it every vault that token was given: a person
+ticks the vaults at 1Password, and each of them comes in.
+
+What it holds: the token (inside the SDK's client) for as long as it lives, each item it reads until
+the answer is written, and the ids of the active entries of its vaults. It keeps no item after
+answering. **It cannot wipe its memory** (Go, and the WebAssembly module's own memory): its END is the
+wiping. avault therefore ends it as early as the design allows (`docs/DESIGN.md`).
+
+It has no arguments, no socket, no port, no file of its own. It writes nothing to disk and nothing to
+its error output. What it answers is a fixed code, never the SDK's text.
+
+## Start
+
+- Started with no arguments; with any argument it exits with status 3 and does nothing.
+- Before it reads the first frame: no core dump (`RLIMIT_CORE` 0; on Linux also `PR_SET_DUMPABLE` 0,
+  which also keeps other programs of the same user from reading its memory). If that fails it exits
+  with status 3. It sets no parent-death signal: on Linux that follows the THREAD that started it, and
+  avault's workers end with their connection. The end of its input is its end (see "End").
+- It empties its own environment, keeping exactly `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`,
+  `http_proxy`, `NO_PROXY`, `no_proxy`. avault gives it nothing else in the first place. (A proxy
+  setting with a password in it is readable by other programs of the same user for the moment before
+  the hardening above, as in every program started with one.)
+- Every HTTP request of the SDK goes through one gate of ours: `https` only, and only to a host under
+  `1password.com`, `1password.ca` or `1password.eu`. The gate counts every request and notes what came
+  back; that is how the codes below are told apart, and how Avibe counts against the day's limit.
+
+## Frames
+
+A frame is a 4-byte big-endian length `N`, then `N` bytes of UTF-8 JSON, one object.
+
+- A request is at most 65,536 bytes. An answer is at most 1,000,000 bytes, so that avault's own answer
+  to Avibe stays within the 1 MiB frame Avibe reads.
+- One request at a time: avault sends the next only after the answer. Every request carries `"id"`
+  (an unsigned integer of avault's choosing); the answer repeats it.
+- A length of 0 or over the limit, JSON that is not an object, a member it does not know, an unknown
+  `op`, an `op` before `open`, a second `open`, a vault it is not bound to: the helper answers
+  `{"ok":false,"code":"failed"}` if it still can, and exits with status 2. Nothing is guessed and
+  nothing is put right: a request that names no vault never means "the first one".
+
+Every answer has `ok`, `id`, and `requests`: the number of HTTP requests sent to 1Password for this
+request, failed ones included. A failure has `code`, and may have `statuses` (the HTTP status codes
+that were not 2xx, at most 8) and, for `limit`, `retry_after_secs` when 1Password said so.
+
+## Requests
+
+### open
+
+```json
+{"op":"open","id":1,"token":"ops_...","vaults":["2fvz5lnbcw5tocokeal7uns7sy","q7d3kzt4m2xwvjh5cy6anbe8rp"]}
+```
+
+The helper makes the SDK's client and lists the vaults this token opens, in one call.
+
+```json
+{"ok":true,"id":1,"protocol":1,"requests":3,"may_write":null,
+ "vaults":[{"id":"2fvz5lnbcw5tocokeal7uns7sy","title":"Avibe Test","content_version":14,"active_items":4},
+           {"id":"q7d3kzt4m2xwvjh5cy6anbe8rp","title":"Work","content_version":3,"active_items":2}]}
+```
+
+- `vaults` left out (avault does so once, when a token is first connected): the helper is bound to
+  EVERY vault the token opens at this moment. More than 64: `too_many_vaults`. None: `vault_gone`.
+- `vaults` given (every later start; the list comes out of avault's sealed envelope): 1 to 64 ids,
+  strictly ascending. A wrong order, a double or an empty list is a broken request. The helper is
+  bound to exactly that list, whatever else the token opens by then: what is not in it is not
+  listed, not read and not named upward.
+- The answer holds the bound vaults the token opens now, in the order of their ids. None of them:
+  `vault_gone`.
+- From here on every request that reads names one vault of that list, and no request changes it.
+- `may_write`: `true` if 1Password says this token may create, change, archive or delete in a vault,
+  `false` if it says it may not, `null` if 1Password does not tell. Never guessed, and never tried out.
+  The SDK at this version names a vault's accessors but not which of them a token is, so protocol 1
+  answers `null`.
+- A vault's title is cut at 256 bytes.
+- Codes: `token_refused` (not a service account token, or 1Password does not take it), `unreachable`,
+  `limit`, `vault_gone`, `too_many_vaults`, `failed`.
+
+### version
+
+```json
+{"op":"version","id":2}
+{"ok":true,"id":2,"requests":1,
+ "vaults":[{"id":"2fvz5lnbcw5tocokeal7uns7sy","title":"Avibe Test","content_version":14,"active_items":4},
+           {"id":"q7d3kzt4m2xwvjh5cy6anbe8rp","title":"Work","content_version":3,"active_items":2}]}
+```
+
+The proof: ONE call to 1Password, ONE moment, the numbers of ALL bound vaults. A vault's
+`content_version` moves at every change 1Password has taken in that vault (a field, a save that changes
+a value back, an entry moved out, archived, deleted). It says nothing about a change that has not
+reached 1Password yet, and the number of one vault says nothing about another.
+
+A bound vault that the token does not open now is missing from the list. None left: `vault_gone`.
+
+### list
+
+```json
+{"op":"list","id":3,"vault":"2fvz5lnbcw5tocokeal7uns7sy"}
+{"ok":true,"id":3,"requests":2,"content_version":14,"title":"Avibe Test",
+ "entries":[{"id":"r4wkhxvsbwyaoct5spc7j6qnpm","title":"Example login","category":"Login",
+             "hosts":["github.com"],"updated":"2027-01-02T05:16:15Z"}]}
+```
+
+- `content_version` is that vault's, read BEFORE the list.
+- Active entries only. No field and no value: listing reads no secret out of 1Password.
+- `hosts`: the host of each website written on the entry, lower case, without scheme, port, path or
+  query; no doubles, at most 16. What is not a host is left out.
+- `updated` is the time of the program that saved the entry, not of its arrival. Compare it for
+  DIFFERENT only, never for newer.
+- A title is cut at 1,024 bytes. More than 5,000 entries, or an answer over the limit: `too_large`.
+
+### item
+
+```json
+{"op":"item","id":4,"vault":"2fvz5lnbcw5tocokeal7uns7sy","item":"r4wkhxvsbwyaoct5spc7j6qnpm"}
+{"ok":true,"id":4,"requests":2,"content_version":14,
+ "item":{"id":"r4wkhxvsbwyaoct5spc7j6qnpm","title":"Example login","category":"Login","version":7,
+         "hosts":["github.com"],"updated":"2027-01-02T05:16:15Z",
+         "fields":[{"id":"username","title":"username","type":"Text"},
+                   {"id":"password","title":"password","type":"Concealed"},
+                   {"id":"TOTP_qkkbdqdppgzmysdoxsf3s23n2a","title":"one-time password","type":"Totp"},
+                   {"id":"hsnb...","title":"recovery","section":"Extras","type":"Concealed","empty":true}]}}
+```
+
+The names of an entry's fields, and no value. (1Password hands out an item only whole, so the values
+pass through the helper's memory here too; they are not put into the answer.) Files, notes and the
+password history are not in it. At most 256 fields; more: `too_large`. A field id that the item
+carries twice is left out: it could not be told which one is meant.
+
+Only an ACTIVE entry is read, here and in `read`. 1Password hands out an entry by its id, and whether
+it still does once the entry is archived is its habit, not a promise. So the helper reads the vault's
+version first and looks the id up in the list of active entries that belongs to that version of that
+vault; it lists the vault again only when its version has moved. An id that is not in that list:
+`not_found`, and the entry is not asked for. What is remembered of one vault never answers for another,
+also when both stand at the same number.
+
+### read
+
+```json
+{"op":"read","id":5,"vault":"2fvz5lnbcw5tocokeal7uns7sy","item":"r4wkhxvsbwyaoct5spc7j6qnpm",
+ "fields":["password","TOTP_qkkbdqdppgzmysdoxsf3s23n2a","nope"]}
+{"ok":true,"id":5,"requests":2,"content_version":14,"item_version":7,
+ "values":[{"field":"password","type":"Concealed","value":"aHVudGVyMg=="},
+           {"field":"TOTP_qkkbdqdppgzmysdoxsf3s23n2a","type":"Totp","code":"492817","period":30},
+           {"field":"nope","missing":true}]}
+```
+
+- `content_version` is that vault's, read BEFORE the item: the value belongs to a version proven before
+  it was read.
+- 1 to 128 field ids, no doubles. One entry of `values` for each, in the order asked.
+- `value` is the standard base64 of the value's bytes. A field without a value: `"empty":true`. A value
+  over 262,144 bytes: `"too_large":true`. A field the item does not have: `"missing":true`.
+- A field of type `Totp` NEVER gives its value (the seed): it gives `code`, computed by 1Password's own
+  code, and `period` in seconds. If 1Password cannot compute it: `"failed":true`.
+- A field id that the item carries twice: `"failed":true`. The wrong one must not go out.
+- The item is gone or archived: `not_found`.
+
+## Codes
+
+| code | meaning |
+|---|---|
+| `unreachable` | 1Password did not answer: no network, no name, no TLS, or our deadline passed |
+| `limit` | 1Password's limit of requests is reached |
+| `token_refused` | at `open` only: not a token, or 1Password does not take it |
+| `revoked` | 1Password took this token in this helper and no longer takes it |
+| `vault_gone` | the vault named is not among those the token opens now; at `open` and `version`: none of the bound vaults is |
+| `too_many_vaults` | at `open` only: the token opens more than 64 vaults |
+| `not_found` | the item is not among the vault's active entries (moved away, deleted and archived look alike) |
+| `too_large` | more than a limit above |
+| `failed` | anything else. It is never a good proof |
+
+How they are told apart, in this order, without reading the SDK's text:
+
+1. Our gate saw a request end without a whole HTTP answer (none at all, or a connection that broke
+   while the answer was read) or with a server error (5xx), or our deadline passed: `unreachable`.
+2. The SDK's `RateLimitExceededError`, or our gate saw HTTP 429: `limit`.
+3. At `open`, the SDK's client does not start otherwise: `token_refused`.
+4. A later request failed otherwise. 1Password reports a revoked token to a running client as a plain
+   error, so the helper asks again from the start: a NEW client with the same token. It does not start:
+   `revoked`. It starts and the vault named is not in its list: `vault_gone`. The vault is there and
+   the item is not in its list of entries: `not_found`. Otherwise `failed`.
+
+`token_refused` and `revoked` say that 1Password does not take the token. They do NOT say why: a token
+the person took back, an account that is locked or unpaid, and an SDK that 1Password has stopped
+serving all look the same from here. Nothing may be deleted on their word.
+
+`vault_gone` is about ONE vault. The helper goes on for the others: asking for a lost vault costs one
+look and no new client. It ends only when none of its vaults is left.
+
+After `token_refused`, `revoked`, `too_many_vaults`, a `vault_gone` that leaves no vault, and after a
+passed deadline, the helper ends once the answer is written.
+
+## End
+
+- End of input on its pipe: it exits at once with status 0, also in the middle of a request and also
+  while an answer waits to be read. This is how avault ends it, and what happens when avault itself
+  ends.
+- An answer that avault does not read within 20 seconds: it exits with status 2.
+- 16 minutes without a request: it exits with status 0. A net under avault's own rule, not the rule.
+- Deadlines: one HTTP request 20 seconds; `open` 45 seconds in all; every other request 25 seconds in
+  all. avault waits a little longer than that and then kills it.
+- Exit status: 0 ended, 2 a broken frame or request, 3 it could not start safely.
+
+## What it is built from
+
+Go (the toolchain pinned in the workflows), `CGO_ENABLED=0`, `-trimpath`,
+`github.com/1password/onepassword-sdk-go` at the version and sum in `go.mod` and `go.sum`. On macOS it
+is signed with the hardened runtime and one entitlement,
+`com.apple.security.cs.allow-unsigned-executable-memory`, which the WebAssembly runtime needs; nothing
+else in avault carries it.

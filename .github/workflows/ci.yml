@@ -103,3 +103,62 @@ jobs:
       - name: Check Windows ARM64 target
         if: runner.os == 'Windows'
         run: cargo check --locked --workspace --target aarch64-pc-windows-msvc
+
+  op-helper:
+    # The small Go program around 1Password's SDK (op-helper/PROTOCOL.md). Built here exactly as the
+    # release builds it: one pinned toolchain, checked by its SHA-256, and no third-party action.
+    name: op-helper
+    runs-on: ubuntu-latest
+    env:
+      GO_VERSION: "1.27.5"
+      GO_LINUX_AMD64_SHA256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+      CGO_ENABLED: "0"
+      GOFLAGS: -mod=readonly
+      GOTOOLCHAIN: local
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Go toolchain
+        run: |
+          build-support/install-go.sh "$GO_VERSION" "$GO_LINUX_AMD64_SHA256" "$RUNNER_TEMP/go-root"
+          echo "$RUNNER_TEMP/go-root/go/bin" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        working-directory: op-helper
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            echo "::error::gofmt would change: $unformatted"
+            exit 1
+          fi
+
+      - name: Vet for Linux and macOS
+        working-directory: op-helper
+        run: |
+          go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+
+      - name: Run tests
+        working-directory: op-helper
+        run: |
+          go test -count=1 ./...
+          CGO_ENABLED=1 go test -race -count=1 ./...
+
+      - name: Build every shipped target
+        run: build-support/build-op-helper.sh "$RUNNER_TEMP/op-helper"
+
+      - name: Build twice, get the same file
+        env:
+          GOCACHE: ${{ runner.temp }}/go-cache-again
+        run: |
+          build-support/build-op-helper.sh "$RUNNER_TEMP/op-helper-again" > /dev/null
+          for target in macos-arm64 macos-x64 linux-x64 linux-arm64; do
+            cmp "$RUNNER_TEMP/op-helper/$target/avault-op" "$RUNNER_TEMP/op-helper-again/$target/avault-op"
+          done
+
+      - name: Start the built helper
+        run: build-support/op-helper-smoke.py "$RUNNER_TEMP/op-helper/linux-x64/avault-op"
