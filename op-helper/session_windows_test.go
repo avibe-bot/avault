@@ -287,12 +287,12 @@ func TestWindowsPrivateUseAndServiceLoss(t *testing.T) {
 }
 
 func TestWindowsSleepAndAgeLimits(t *testing.T) {
-	var l limits
-	if !l.phase(idleLimit-time.Second, proofLimit, false, false) || l.phase(idleLimit, proofLimit, true, false) {
+	var idle limits
+	if !idle.phase(idleLimit-time.Second, proofLimit, false, false) || idle.phase(idleLimit, proofLimit, true, false) {
 		t.Fatal("proof extended idle")
 	}
-	l.last = ageLimit - time.Minute
-	if !l.phase(ageLimit-time.Second, proofLimit, true, false) || l.phase(ageLimit, proofLimit, false, true) {
+	age := limits{last: ageLimit - time.Minute}
+	if !age.phase(ageLimit-time.Second, proofLimit, true, false) || age.phase(ageLimit, proofLimit, false, true) {
 		t.Fatal("age limit changed")
 	}
 }
